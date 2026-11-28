@@ -22,13 +22,13 @@ same key (see [Release signing](#release-signing)).
 
 Every push to the default branch is tested and built, and each new version is
 published to a GitHub Release, whose files never change afterwards. Open the
-**Releases** page (or the **`v21.1.0`** tag) and take:
+**Releases** page (or the **`v21.2.1`** tag) and take:
 
 | Asset | For |
 | --- | --- |
-| `Ferritext-21.1.0.apk` | Android 5.0+ — sideload it via *Install unknown apps*, or `adb install -r`. Calls need Android 6 or later |
-| `Ferritext-21.1.0-windows.exe` | Windows 10 and 11 (64-bit) — the same app in one file, with nothing to install. Windows may say that it does not know the publisher: choose *More info*, then *Run anyway*. |
-| `Ferritext-21.1.0-desktop.py` | Windows / macOS / Linux — one file with its fonts and icons inside. Run it with Python 3.11+ after `pip install kivy requests websocket-client cryptography qrcode pillow`. |
+| `Ferritext-21.2.1.apk` | Android 5.0+ — sideload it via *Install unknown apps*, or `adb install -r`. Calls need Android 6 or later |
+| `Ferritext-21.2.1-windows.exe` | Windows 10 and 11 (64-bit) — the same app in one file, with nothing to install. Windows may say that it does not know the publisher: choose *More info*, then *Run anyway*. |
+| `Ferritext-21.2.1-desktop.py` | Windows / macOS / Linux — one file with its fonts and icons inside. Run it with Python 3.11+ after `pip install kivy requests websocket-client cryptography qrcode pillow`. |
 
 Each Actions run keeps them for a week too: the APK and the desktop file as
 the **`ferritext-release`** artifact, the executable as
@@ -57,12 +57,61 @@ QR code of the page's address, and the steps to install the app and keep
 it running.
 
 ```bash
-python3 tools/download_page.py Ferritext-21.1.0.apk site/ \
+python3 tools/download_page.py Ferritext-21.2.1.apk site/ \
     --url https://your.host/ferritext/        # then serve site/ there
 ```
 
 Relay 12.2.1 and later can serve the page too, at `/download/` on the
 relay's own address: whoever can reach the relay can reach it.
+
+## What's in 21.2.1
+
+A remote session's screen shows again when the call goes through the
+relay's WebSocket (where UDP cannot get through): 21.2.0 could leave it
+on *Reconnecting…* for good. 21.2.0 was not published, so its changes
+(below) come with it.
+
+**Remote access**
+
+- **Reconnecting… for good**: when nothing was heard from the other side
+  for 2.5 seconds, the shared screen's bits had no limit, and the silence
+  read as a clean network, so they stepped up: to 12.3 Mbit/s at 1440p
+  (18.6 at 60 a second), past the relay's 8 per sender. On the WebSocket
+  those pictures held up the call's own packets, so nothing got through
+  and the session never came back. Silence now counts as pictures lost,
+  and the screen goes at the least rate (500 kbit/s) until the other side
+  is heard again, then steps back up as before.
+
+## What's in 21.2.0
+
+A computer controlling another types on it again, its password on a
+locked screen too, and the side in control chooses how sharp and how
+smooth the other's screen comes.
+
+**Remote access**
+
+- **Typing from a computer**: once a text field in Ferritext had been
+  used, a computer controlling another sent nothing it typed (letters,
+  digits, signs, spaces), only keys such as Enter, so a locked screen's
+  password could not be typed either. Ferritext now holds the keyboard
+  while the pointer is over their screen, and takes it back within a
+  frame when a field here lets it go.
+- **Enter from a phone**: in *Keys › Type on their computer*, Enter also
+  sent a Backspace for each character typed since the last Enter, so the
+  line just typed was erased there but for its first letter.
+- **Picture size**: *Keys › Picture size* in a session, or *Settings ›
+  Remote access › Computers you control*: Auto, 480p, 720p, 1080p or
+  1440p, never more than their screen. Auto is up to 1440p from a
+  computer (a 1440p screen came at 1080 lines, its words soft) and
+  1080p on a phone or with Data saver.
+- **Frame rate**: Auto (as their computer is set: 30 a second, or 60 with
+  its *Smoother screen*), 15, 30 or 60.
+- **Bits to match**: each size and rate has its own ceiling, from 2.3
+  Mbit/s at 480p to 18.6 at 1440p and 60 a second, and steps down from it
+  while pictures are lost or the network's delay grows, as before. A
+  still screen still sends nothing, Data saver still holds it to 1.5
+  Mbit/s, and a relay's own limit applies through it. An older Ferritext
+  on their computer sends 1080 lines at its own rate, as before.
 
 ## What's in 21.1.0
 

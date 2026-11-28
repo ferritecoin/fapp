@@ -2506,7 +2506,7 @@ REQUIRE_TLS = _os.environ.get("FEXT_REQUIRE_TLS", "") not in ("", "0", "false")
 
 APP_NAME = "Ferritext"
 #: Must equal `version` in buildozer.spec — CI refuses to build if not.
-APP_VERSION = "21.1.0"
+APP_VERSION = "21.2.1"
 
 # The identity/QR payload keeps carrying the ORIGINAL tag. It is wire data
 # that older clients already produce and consume, so renaming the app must
@@ -11072,6 +11072,7 @@ class CallEngine(threading.Thread):
         # saver; 0: no limit); the least delay lately, ms (_delay_grew).
         self._sstep = 0
         self.screen_cap = 0
+        self.screen_ask = (0, 0)     # 21.2: their lines and rate; 0: Auto
         self._rtt_floor: Optional[float] = None
         self._vhidden: dict = {}          # track -> its rung before hidden
         self._vclean: dict = {}           # track -> clean periods in a row
@@ -11380,6 +11381,8 @@ class CallEngine(threading.Thread):
             whole, lost = theirs["whole"] - base[0], theirs["lost"] - base[1]
             if whole >= 0 and lost >= 0 and whole + lost:
                 loss = lost / (whole + lost)
+        if self.path is None:   # 21.2.1: nothing heard lately is loss too
+            loss = 1.0          # (their counts stood still: read as clean)
         flags = self.media["flags"]
         sound = None
         # 19.0: the codec first, since HEVC and AV1 need fewer bits for
@@ -11444,7 +11447,9 @@ class CallEngine(threading.Thread):
         side loses pictures (5 % or more) or the way's delay has grown (a
         queue filling: _delay_grew), a step higher after six clean seconds;
         never above what the way takes, nor what the side controlling it
-        asks (Data saver: screen_cap). Its size VIDEO_SCREEN's."""
+        asks (Data saver: screen_cap). 21.2: its size and rate what that
+        side asks (screen_ask), the steps theirs (screen_steps); else
+        VIDEO_SCREEN's size and this computer's rate, as before."""
         step, clean = self._sstep, self._vclean.get("s", 0)
         if loss >= 0.05 or self._delay_grew(now):
             step, clean = min(len(SCREEN_STEPS) - 1, step + 1), 0
@@ -11453,15 +11458,16 @@ class CallEngine(threading.Thread):
             if clean >= 3:
                 step, clean = max(0, step - 1), 0
         self._sstep, self._vclean["s"] = step, clean
-        kbps = video_kbps(SCREEN_STEPS[step], codec)
+        if "s" not in self._vplanned:   # 21.1 (SCREEN60): a share begins:
+            self._sfps = screen_fps()     # its rate, as its capture's
+        lines, rate = self.screen_ask
+        short, fps = lines or VIDEO_SCREEN.short, rate or self._sfps
+        kbps = video_kbps(screen_steps(short, fps)[step], codec)
         if self.screen_cap:
             kbps = min(kbps, self.screen_cap)
         budget = self._video_budget()
         if budget is not None:
             kbps = min(kbps, budget)
-        if "s" not in self._vplanned:   # 21.1 (SCREEN60): a share begins:
-            self._sfps = screen_fps()     # its rate, as its capture's
-        short, fps = VIDEO_SCREEN.short, self._sfps
         told, size = self._vkbps.get("s", kbps), (short, codec, fps)
         if self._vplanned.get("s") != size or abs(kbps - told) > told // 10:
             self._vplanned["s"], self._vkbps["s"] = size, kbps
@@ -11488,10 +11494,13 @@ class CallEngine(threading.Thread):
         straight between the devices; through the relay, what it takes
         less the sound (below the ladder's least through a relay before
         13.1, rather than packets it would drop); over the WebSocket, the
-        ladder's least."""
-        if self.path == "direct" or self.path is None:
+        ladder's least. 21.2.1: with no way heard from lately, the least
+        too; it was no limit, and a screen at 1440 lines (up to 18.6
+        Mbit/s) then held up the call's own packets on the WebSocket and
+        went past the relay's 8 per sender: "Reconnecting…" for good."""
+        if self.path == "direct":
             return None
-        if self.path == "ws":
+        if self.path is None or self.path == "ws":
             return VIDEO_LADDER[0].kbps
         pps = max(0, self.relay_pps - 1000 // self.packet_ms - 20)
         budget = pps * VIDEO_PIECE_BYTES * 8 // 1000
@@ -11899,15 +11908,17 @@ class CallEngine(threading.Thread):
                     pass
         if self.keys is None:
             return
-        self._ping(now)
-        self._say_media(now)
-        self._adapt_video(now)
-        self._resend_input(now)                                   # 19.0
+        # The way first (21.2.1), so the pictures are planned for the way
+        # heard from now, not the one a tick ago.
         path = (self._paths(now) or [None])[0] if \
             any(now - t < self.FRESH for t in self._rx.values()) else None
         if path != self.path:
             self.path = path
             self._on_event("path", path)
+        self._ping(now)
+        self._say_media(now)
+        self._adapt_video(now)
+        self._resend_input(now)                                   # 19.0
         if not self.audio_on:
             return
         if path is not None:
@@ -12734,6 +12745,24 @@ def screen_fps() -> int:
     return 60 if load_prefs().get("remote_smooth") is True else 30
 
 
+#: 21.2 (the owner, 27 Nov: "the default remoting resolution is too low and
+#: blurry"): the sizes the side controlling a computer may ask its screen
+#: at, by the shorter side (never more than the screen's own), and the
+#: rates. 0 in either: Auto (remote_lines_asked; the computer's own rate).
+REMOTE_LINES = (480, 720, 1080, 1440)
+REMOTE_RATES = (15, 30, 60)
+
+
+def screen_steps(lines: int, fps: int) -> tuple:
+    """21.2: SCREEN_STEPS (1080 lines, 30 a second) for a screen coded at
+    `lines` and `fps`: in proportion to its lines to the power 1.5 (its
+    pixels to the .75: a larger picture of one screen holds the same
+    words, each in more pixels) and its rate to the .6 (more pictures,
+    each changed less), measured in bench_remote_212.py."""
+    k = (lines / VIDEO_SCREEN.short) ** 1.5 * (fps / VIDEO_SCREEN.fps) ** .6
+    return tuple(max(100, int(kbps * k) // 100 * 100) for kbps in SCREEN_STEPS)
+
+
 def video_ceiling() -> VideoRung:
     """Settings › Calls › Video quality: the most a call's camera sends."""
     chosen = load_prefs().get("video_quality")
@@ -12773,6 +12802,9 @@ def video_size(width: int, height: int, short: int,
 #: 21.1: a shared screen's longer side at the most: a phone's decoder
 #: takes 3840 (4K) across, not two or three screens side by side.
 SCREEN_LONGEST = 3840
+#: FFmpeg's ways to read a screen, each at a rate chosen as it opens:
+#: Windows', X11's (the two that can leave the pointer out), a Mac's.
+SCREEN_GRABS = ("gdigrab", "x11grab", "avfoundation")
 
 
 def video_fit(width: int, height: int, box_w: float, box_h: float,
@@ -12819,10 +12851,12 @@ def phone_picture() -> int:
 def video_box(size: tuple, track: str = "v") -> tuple:
     """The size a tile's picture is asked for and drawn at: the tile's;
     on a phone, no more than VIDEO_PHONE_SHORT on its shorter side (a
-    camera's: phone_picture)."""
+    camera's: phone_picture; 21.2: a screen's, the size its owner chose
+    to ask a computer it controls for, where that is more)."""
     w, h = size
     most = None if not IS_ANDROID else phone_picture() if track == "v" \
-        else VIDEO_PHONE_SHORT.get(track)
+        else max(VIDEO_PHONE_SHORT["s"], remote_lines()) \
+        if track == "s" else VIDEO_PHONE_SHORT.get(track)
     if not most or min(w, h) <= most:
         return (w, h)
     k = most / min(w, h)
@@ -13738,6 +13772,7 @@ class FfmpegVideoCoder:
         self.source = source
         self.capture = capture_for(source)        # 21.0: the helper's too
         self.capture.start()
+        self._rate = self._opened_rate()          # 21.2: as it reads now
         self.plan: list = []            # [(layer, short, fps, kbps)]
         self.codec = "h264"
         self._coders: dict = {}         # layer -> [encoder, due, key at]
@@ -13766,14 +13801,14 @@ class FfmpegVideoCoder:
     def pointer_can_go(self) -> bool:
         return isinstance(self.capture, DeskCapture) or (
             self.source.kind == "screen" and bool(self.source.options) and
-            self.source.format in ("gdigrab", "x11grab"))
+            self.source.format in SCREEN_GRABS[:2])
 
     def _apply_pointer(self) -> None:
         self.pointer = drawn = self._pointer_wanted
         if isinstance(self.capture, DeskCapture):
             self.capture.pointer = drawn
         elif self.source.kind == "screen" and \
-                self.source.format in ("gdigrab", "x11grab"):
+                self.source.format in SCREEN_GRABS[:2]:
             # FFmpeg's grab draws it or not from when it opens: opened again.
             self.source = self.source._replace(options=tuple(
                 dict(o, draw_mouse="1" if drawn else "0")
@@ -13788,6 +13823,37 @@ class FfmpegVideoCoder:
         second, kbit/s) and the codec; [] sends nothing."""
         with self._lock:
             self.plan, self.codec = list(plan), codec
+
+    def _opened_rate(self) -> int:
+        """Pictures a second the screen is read at, as asked when opened."""
+        if isinstance(self.capture, DeskCapture):
+            return self.capture.fps
+        first = self.source.options[0] if self.source.options else {}
+        return int(first.get("framerate", 0) or 0)
+
+    def _apply_rate(self) -> None:
+        """21.2: a screen read as fast as the plan's fastest size is sent
+        (the side controlling it may ask 15, 30 or 60 a second): the
+        service's helper told; FFmpeg's grab, which reads at the rate it
+        opened with, opened again (as for the pointer). Done by poll, on
+        the sending thread."""
+        with self._lock:
+            want = max((p[2] for p in self.plan), default=0)
+        if not want or want == self._rate:
+            return
+        self._rate = want
+        if isinstance(self.capture, DeskCapture):
+            self.capture.fps = want
+        elif self.source.options and self.source.format in SCREEN_GRABS:
+            base = {k: v for k, v in self.source.options[0].items()
+                    if k != "framerate"}
+            self.source = self.source._replace(options=tuple(
+                dict(base, framerate=str(fps))
+                for fps in dict.fromkeys((want, 30, 15))))
+            self.capture.stop()
+            self.capture = VideoCapture(self.source)
+            self.capture.start()
+            self._serial = 0
 
     def ask_key(self, layer: Optional[int] = None) -> None:
         with self._lock:
@@ -13818,8 +13884,11 @@ class FfmpegVideoCoder:
                 self.capture = VideoCapture(self.source)
                 self.capture.start()
                 self.pointer = True              # drawn in, until asked
+                self._rate = self._opened_rate()
         if self._pointer_wanted != self.pointer and not self._closed:
             self._apply_pointer()
+        if self.source.kind == "screen" and not self._closed:
+            self._apply_rate()
         got = self.capture.next_frame(self._serial, timeout)
         if got is None or self._closed:
             return []
@@ -13837,6 +13906,9 @@ class FfmpegVideoCoder:
         for layer, short, fps, kbps in plan:
             size = video_size(frame.width, frame.height, short,
                               SCREEN_LONGEST if screen else 0)
+            if screen and min(size) < short:    # 21.2: a smaller screen
+                kbps = kbps * screen_steps(min(size), fps)[0] // \
+                    screen_steps(short, fps)[0]  # than asked: its own bits
             held = self._coders.get(layer)
             if held is None or held[0].size != size or \
                     held[0].codec != codec or held[0].fps != fps:
@@ -17875,7 +17947,7 @@ class DeskCapture(threading.Thread):
             lost = None
             shown, width, height, address = got
             frame = desk_frame(av, address, width, height)
-            if self.gave is None or self.gave[:2] != (width, height):
+            if self.gave != (width, height, self.fps):     # 21.2: its rate
                 self.gave = (width, height, self.fps)
                 log.info("video: the screen through the service, %sx%s",
                          width, height)
@@ -17883,6 +17955,7 @@ class DeskCapture(threading.Thread):
                 self.shown = shown
                 self._frame, self._serial = frame, self._serial + 1
                 self._cond.notify_all()
+            period = 1.0 / self.fps            # 21.2: as asked now
             due = max(due + period, now - period)
             self._halt.wait(max(0.0, due - time.monotonic()))
 
@@ -18505,6 +18578,91 @@ REMOTE_SAVER_KBPS = 1500
 def remote_saver() -> bool:
     chosen = load_prefs().get("remote_saver")
     return IS_MOBILE if chosen is None else chosen is True
+
+
+def remote_lines() -> int:
+    """21.2: the size this side asks a computer it controls to send its
+    screen at (Settings › Remote access, Keys): REMOTE_LINES' or 0, Auto."""
+    chosen = load_prefs().get("remote_lines")
+    return chosen if chosen in REMOTE_LINES else 0
+
+
+def remote_lines_auto() -> int:
+    """...Auto, as a size: 1440 lines from a computer (a screen of 1080
+    sends its own 1080, as before); 1080 on a phone, or with Data saver,
+    where a larger picture costs more data and is drawn small anyway."""
+    return 1080 if IS_MOBILE or remote_saver() else 1440
+
+
+def remote_lines_asked() -> int:
+    return remote_lines() or remote_lines_auto()
+
+
+def remote_view_rows(app: "FextApp", then: Callable[[], None],
+                     opened: Callable = lambda menu: menu()) -> list:
+    """21.2: the rows that choose how a computer this side controls sends
+    its screen (Keys during a session, Settings › Remote access); `then`
+    once one is chosen; `opened(menu)` opens a row's menu (Keys: closed
+    first, as its other rows)."""
+    lines, rate = remote_lines(), remote_rate()
+    return [ListRow("screen", tr("Picture size"), tr(
+        "Auto: up to {lines}p, never more than their screen",
+        lines=remote_lines_auto()) if not lines else tr(
+        "{lines}p, never more than their screen", lines=lines),
+        chevron=True, on_tap=lambda: opened(
+            lambda: choose_remote_lines(app, then))),
+        ListRow("video", tr("Frame rate"), tr(
+            "Auto: as their computer is set (30 a second, or 60 with its "
+            "Smoother screen)") if not rate else tr(
+            "{fps} a second", fps=rate), chevron=True,
+            on_tap=lambda: opened(lambda: choose_remote_rate(app, then)))]
+
+
+def choose_remote_lines(app: "FextApp", then: Callable[[], None]) -> None:
+    """...the size, each with the most it may take while things move."""
+    now, rate = remote_lines(), remote_rate() or VIDEO_SCREEN.fps
+
+    def pick(lines: int) -> None:
+        app.set_remote_view("remote_lines", lines)
+        then()
+    MenuSheet([("check" if not now else "screen", tr(
+        "Auto · up to {lines}p", lines=remote_lines_auto()),
+        lambda: pick(0))] + [
+        ("check" if n == now else "screen", tr(
+            "{lines}p · up to {mbps} Mbit/s", lines=n,
+            mbps=f"{screen_steps(n, rate)[0] / 1000:g}"),
+         lambda n=n: pick(n)) for n in REMOTE_LINES],
+        title=tr("Picture size")).open()
+
+
+def choose_remote_rate(app: "FextApp", then: Callable[[], None]) -> None:
+    """...the frame rate."""
+    now = remote_rate()
+
+    def pick(fps: int) -> None:
+        app.set_remote_view("remote_fps", fps)
+        then()
+    MenuSheet([("check" if not now else "video", tr(
+        "Auto · as their computer is set"), lambda: pick(0))] + [
+        ("check" if fps == now else "video", tr("{fps} a second", fps=fps),
+         lambda f=fps: pick(f)) for fps in REMOTE_RATES],
+        title=tr("Frame rate")).open()
+
+
+def remote_rate() -> int:
+    """21.2: the frame rate this side asks for: REMOTE_RATES' or 0, Auto
+    (the computer's own: 30, or 60 with its Smoother screen)."""
+    chosen = load_prefs().get("remote_fps")
+    return chosen if chosen in REMOTE_RATES else 0
+
+
+def remote_limit_word() -> dict:
+    """What the side controlling a computer asks of its screen, every few
+    seconds and when it changes: Data saver's ceiling (0: none), that it
+    draws the pointer itself (21.1), and (21.2) the size and rate. A
+    Ferritext before 21.2 reads the first two only."""
+    return {"op": "limit", "kbps": REMOTE_SAVER_KBPS if remote_saver()
+            else 0, "pt": 1, "h": remote_lines_asked(), "f": remote_rate()}
 
 
 # ---- what the controlled computer can tell and do (Windows) ----------------
@@ -32390,6 +32548,16 @@ class CallMeterSheet(Sheet):
             self.add(InfoLabel(line, font_size=fs(15)))
 
 
+def kivy_hears_typing() -> bool:
+    """21.2: whether Kivy's window hears what keys type now (SDL's text
+    input, on while something holds the window's keyboard). True where it
+    cannot be told."""
+    try:
+        return bool(Window._win.is_keyboard_shown())
+    except Exception:              # another window, or none
+        return True
+
+
 def kivy_remote_keys() -> dict:
     """19.0 (REMOTE): Kivy's key codes to REMOTE_KEYS' names (the keys a
     controller sends by name; letters and digits for shortcuts)."""
@@ -32485,6 +32653,7 @@ class RemoteSurface(Widget):
         self._scroll = 0.0
         self._codes: dict = {}
         self._altgr, self._ctrl_at = False, 0.0
+        self._keyboard = None        # the window's keyboard, held (21.2)
         # A computer's fingers (a touch screen) as a touch's; its mouse is
         # its own (on_touch_down: device "mouse").
         self.mode = remote_touch_mode() if IS_MOBILE else "touch"
@@ -32505,6 +32674,8 @@ class RemoteSurface(Widget):
             self._codes = kivy_remote_keys()
             Window.bind(mouse_pos=self._hover, on_key_down=self._key_down,
                         on_key_up=self._key_up, on_textinput=self._typed)
+            Clock.schedule_interval(self._keep_keyboard, 0)
+            self._hover(Window, Window.mouse_pos)   # over it already
         self._draw_pointer()
         return True
 
@@ -32517,6 +32688,8 @@ class RemoteSurface(Widget):
         if not IS_MOBILE:
             Window.unbind(mouse_pos=self._hover, on_key_down=self._key_down,
                           on_key_up=self._key_up, on_textinput=self._typed)
+            Clock.unschedule(self._keep_keyboard)
+            self._let_keyboard_go()
         for name in list(self._keys) + list(self._mods):
             self.send(INPUT_KEY, (REMOTE_KEYS.index(name), 0))
         self._keys.clear()
@@ -32589,8 +32762,40 @@ class RemoteSurface(Widget):
         if over != self._over:
             self._over = over
             self._system_cursor()
+            if over:
+                self._hold_keyboard()
         if at is not None:
             self._move(at)
+
+    # -- the keyboard (21.2) ---------------------------------------------------
+    def _hold_keyboard(self) -> None:
+        """A computer's keyboard held while the pointer is over their
+        picture. Kivy hears what keys type (on_textinput) only while
+        something holds the window's keyboard: once a text field here lost
+        focus, nothing did, and a controller's letters, digits, signs and
+        spaces went nowhere (the owner, 27 Nov). A text field here that
+        takes it is let have it (_keyboard_gone); it is taken back as the
+        pointer comes over their picture, at a click there, and within a
+        frame of nothing holding it (_keep_keyboard)."""
+        if not IS_MOBILE and self._keyboard is None:
+            self._keyboard = Window.request_keyboard(self._keyboard_gone,
+                                                     self) or False
+
+    def _keep_keyboard(self, _dt: float) -> None:
+        """Each frame: over their picture, and nothing holds the keyboard
+        (a text field here let it go): held again before the next key."""
+        if self._over and not kivy_hears_typing():
+            self._keyboard = None
+            self._hold_keyboard()
+
+    def _keyboard_gone(self) -> None:
+        """Kivy's: a text field here took the keyboard, or it was let go."""
+        self._keyboard = None
+
+    def _let_keyboard_go(self) -> None:
+        keyboard, self._keyboard = self._keyboard, None
+        if keyboard:
+            keyboard.release()
 
     # -- their pointer, drawn here (21.1, CURSOR30) ------------------------------
     def pointer_said(self, shape: str, at: Optional[tuple] = None,
@@ -32673,6 +32878,7 @@ class RemoteSurface(Widget):
                 button in ("right", "middle"):
             if at is None:
                 return False
+            self._hold_keyboard()
             touch.grab(self)
             number = {"left": 1, "right": 2, "middle": 3}.get(button, 1)
             touch.ud["remote_button"] = number
@@ -32865,6 +33071,7 @@ class RemoteSurface(Widget):
         (_typed) unless Ctrl, Alt or the system key is held: a shortcut."""
         if not (self.active and self._over):
             return False
+        self._hold_keyboard()              # 21.2: for the keys after this
         name = self._codes.get(key)
         if name is None:
             return True
@@ -32947,7 +33154,12 @@ class RemoteTypeSheet(Sheet):
         self.send(INPUT_KEY, (number, 1))
         self.send(INPUT_KEY, (number, 0))
         if name == "enter":
-            self.field.text = self._was = ""
+            # 21.2: what was typed is forgotten before the field is
+            # emptied: emptied first (a = b = "" sets a first), the field's
+            # change took the line as deleted and sent a Backspace for each
+            # of its characters, after the Enter.
+            self._was = ""
+            self.field.text = ""
 
     def _changed(self, _w, text: str) -> None:
         was, self._was = self._was, text
@@ -33205,7 +33417,8 @@ class RemoteKeysSheet(Sheet):
                     lambda: RemoteRestartSheet(app).open())),
             ListRow("info", tr("What went wrong there…"), tr(
                 "Its log of sessions: when they dropped, and why"),
-                chevron=True, on_tap=lambda: self._then(app.remote_log_ask)),
+                chevron=True, on_tap=lambda: self._then(app.remote_log_ask))]
+            + remote_view_rows(app, lambda: None, self._then) + [
             ListRow("download", tr("Data saver"), tr(
                 "Their screen at {mbit} Mbit/s at most, for mobile data",
                 mbit=mbit), control=ToggleSwitch(
@@ -33463,12 +33676,25 @@ class RemoteAccessSheet(Sheet):
             "What the people listed see it as"), control=rename),
             ListRow("screen", tr("Smoother screen"), tr(
                 "Read 60 times a second, not 30, while it is controlled or "
-                "shown to one person: what moves is smoother and seen up to "
-                "8 ms sooner; twice the work for this computer, and more "
-                "data while things move"), control=ToggleSwitch(
+                "shown to one person, unless whoever controls it chooses "
+                "otherwise: what moves is smoother and seen up to 8 ms "
+                "sooner; twice the work for this computer, and more data "
+                "while things move"), control=ToggleSwitch(
                     screen_fps() == 60,
                     lambda on: save_pref("remote_smooth", bool(on))))],
             inset=0))
+        # 21.2: how a computer this side controls sends its screen here.
+        self.add(SectionHead(tr("Computers you control")))
+        self.add(rows_card(remote_view_rows(self.app, self._fill) + [ListRow(
+            "download", tr("Data saver"), tr(
+                "Their screen at {mbit} Mbit/s at most, for mobile data",
+                mbit=f"{REMOTE_SAVER_KBPS / 1000:g}"),
+            control=ToggleSwitch(remote_saver(), lambda on: (
+                self.app.set_remote_saver(on), self._fill())))], inset=0))
+        self.add(hint(tr(
+            "A larger picture is sharper, and takes more data while things "
+            "move on it; a still screen takes almost none at any size. A "
+            "relay's own limit applies through it.")))
         self.add(SectionHead(tr("Before you leave")))
         self.add(rows_card(self._checklist(), inset=0))
         if IS_WINDOWS:                         # 21.0 (SERVICE29)
@@ -46167,8 +46393,7 @@ class RemoteControlMixin:
         if self.controlling(call):
             if now - call.__dict__.get("rc_limit_at", 0.0) >= 5.0:
                 call.rc_limit_at = now
-                engine.send_rcmd({"op": "limit", "kbps": REMOTE_SAVER_KBPS
-                                  if remote_saver() else 0, "pt": 1})
+                engine.send_rcmd(remote_limit_word())
             overlay = self._call_overlay       # 21.1: waiting, or no longer
             if overlay is not None and (overlay.waiting or
                                         overlay.picture.rect() is None):
@@ -46360,12 +46585,16 @@ class RemoteControlMixin:
         self._set_status(remote_touch_hint(mode), T.text_2)
 
     def set_remote_saver(self, on: bool) -> None:
-        save_pref("remote_saver", bool(on))
+        self.set_remote_view("remote_saver", bool(on))
+
+    def set_remote_view(self, pref: str, value) -> None:
+        """Data saver, or (21.2) the size or rate asked of a computer's
+        screen: kept, and told at once to one this side controls now."""
+        save_pref(pref, value)
         call = self.call
         if call is not None and call.engine is not None and \
                 self.controlling(call):
-            call.engine.send_rcmd({"op": "limit", "kbps": REMOTE_SAVER_KBPS
-                                   if on else 0, "pt": 1})
+            call.engine.send_rcmd(remote_limit_word())
 
     def _remote_cmd(self, call: "Call", word: dict) -> None:
         """A word of a controlled screen's (PKT_RCMD, sealed with the
@@ -46385,6 +46614,9 @@ class RemoteControlMixin:
         engine = call.engine
         if op == "limit":
             engine.screen_cap = _int(word.get("kbps"), 0, 100000) or 0
+            lines, rate = word.get("h"), word.get("f")     # 21.2
+            engine.screen_ask = (lines if lines in REMOTE_LINES else 0,
+                                 rate if rate in REMOTE_RATES else 0)
             here = word.get("pt") == 1           # 21.1 (CURSOR30): theirs
             if here != call.rc_pointer_here:
                 self._pointer_ticks(call, here)

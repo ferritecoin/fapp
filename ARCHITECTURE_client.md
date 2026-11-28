@@ -664,7 +664,11 @@ behind a full second of bits. The receiver keeps a stream across the
 quiet (`VideoAssembler.follows`, `VideoReceiver` `QUIET`, `GONE`). The
 sender's ceiling steps through `SCREEN_STEPS` on loss or a delay that
 grows (`_plan_screen`, `_delay_grew`: the round trip against its
-lowest), and back up when the link is clean; Data saver caps it.
+lowest), and back up when the link is clean; Data saver caps it. The way
+caps it too (`_video_budget`): none straight, the relay's limit less the
+sound through it, and the ladder's least over the WebSocket or while
+nothing is heard (21.2.1: silence is no limit and no clean seconds;
+`_tick` judges the way before the pictures are planned).
 
 **20.0.** *A call that hears nothing* is kept `CALL_DROP_SECONDS` (two
 minutes): while quiet the engine registers with the relay every
@@ -730,6 +734,23 @@ Windows computer then reads its screen without it
 (`FfmpegVideoCoder.set_pointer`) and tells its shape and a local move
 (`op: cursor`, `_pointer_tick`, `remote_pointer_now`). The screen is
 read at `screen_fps()`: 60 with *Smoother screen*.
+
+**21.2.** The side controlling asks for the picture's size and rate in
+its `limit` word (`"h"`, `"f"`: `remote_limit_word`, from
+`remote_lines_asked` and `remote_rate`; Auto is 1440 lines from a
+computer, 1080 on a phone or with Data saver). The computer keeps them
+(`CallEngine.screen_ask`) and plans by them (`_plan_screen`), never above
+its screen's own size (`video_size`); each size and rate has its own
+steps (`screen_steps`: `SCREEN_STEPS` scaled by lines^1.5 and rate^0.6),
+and a screen smaller than asked takes its own size's bits
+(`FfmpegVideoCoder.poll`). Its capture follows the plan's rate
+(`FfmpegVideoCoder._apply_rate`: FFmpeg's grab opened again, the
+service's helper told). An older Ferritext on either side keeps 1080
+lines and the computer's own rate. A computer controlling holds the
+window's keyboard while the pointer is over their picture
+(`RemoteSurface._hold_keyboard`, `_keep_keyboard`, `kivy_hears_typing`):
+Kivy hears what keys type (`on_textinput`) only while something holds
+it, and a text field that lost focus let it go.
 
 The design notes for calls are in `CallSession`'s, `RoomCall`'s and
 `CallEngine`'s docstrings.
@@ -1062,7 +1083,7 @@ the fact.
 | change what a remote session can ask of the computer | `PKT_RCMD`, `parse_rcmd`, `CallEngine.send_rcmd`; `RemoteControlMixin.remote_ask`, `_remote_cmd` (who may ask what), `_remote_here`, `_remote_there`; Windows: `windows_screen_state`, `windows_programs`, `windows_close_program`, `computer_restart`; the sheets `RemoteKeysSheet`, `RemoteCadSheet`, `RemoteProgramsSheet`, `RemoteRestartSheet` |
 | change which computer answers | `device_id`, `device_name`, `remote_computer_seen`, `remote_computers`, `RemoteComputersSheet`; the offer's checks: `remote_offer_for_here`, `remote_offer_once`, `REMOTE_OFFER_SKEW` |
 | change the Before you leave list | `remote_checklist`, `RemoteAccessSheet`; reading Windows: `windows_signs_in_by_itself`, `windows_screen_locks_itself` |
-| change how a shared screen spends bits | `frame_signature`, `SCREEN_SETTLE`, `VIDEO_SCREEN_KEY_EVERY`, `SCREEN_VBV` (`FfmpegVideoCoder.poll`, `FfmpegEncoder._buffer`); `SCREEN_STEPS`, `CallEngine._plan_screen`, `_delay_grew`; Data saver: `remote_saver`, `REMOTE_SAVER_KBPS` |
+| change how a shared screen spends bits | `frame_signature`, `SCREEN_SETTLE`, `VIDEO_SCREEN_KEY_EVERY`, `SCREEN_VBV` (`FfmpegVideoCoder.poll`, `FfmpegEncoder._buffer`); `SCREEN_STEPS`, `screen_steps`, `CallEngine._plan_screen`, `_delay_grew`; Data saver: `remote_saver`, `REMOTE_SAVER_KBPS`; the size and rate asked (21.2): `remote_limit_word`, `screen_ask`, `REMOTE_LINES`, `REMOTE_RATES`, `remote_view_rows` |
 | change the watcher | `guard_loop`, `GUARD_*`, `guard_tell`, `guard_beat`, `_guard_alive`; the app's side: `FextApp.keep_running`, `_guard_beat`, `guard_closed` |
 | change how a settings file is written | `write_durably`, `read_durably` (`save_pref`, `load_prefs`, `IdentityManager._save`) |
 | change a tapped message's menu, or the reply's options | `ConversationScreen.message_actions`, `MessageMenu`, `_place_menu`; `reply_options`, `QuoteSheet`, `ChatPickSheet` |

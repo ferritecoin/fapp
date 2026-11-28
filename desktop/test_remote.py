@@ -14,7 +14,9 @@ and is placed again, someone not listed set aside, and control asked in an
 ordinary call, allowed, and ended by the screen no longer shared. Last,
 the computer's real injector: on X11 (Xvfb) it moves the pointer, holds a
 button and a key and types into a window; on Windows (the Devices
-workflow) it moves the cursor and reads it back.
+workflow) it moves the cursor and reads it back. And (21.2) a controller's
+own keyboard over their picture: real keys on X11, and on Windows typing
+as Windows gives it to a window (WM_CHAR).
 """
 import ctypes
 import ctypes.util
@@ -425,6 +427,39 @@ surface._key_up(None, by_name["ctrl"])
 check("a Ctrl held before AltGr was pressed is the person's own: kept",
       sent == [(KEY, (key("ctrl"), 1)), (KEY, (key("ctrl"), 0))], sent)
 surface.active = surface._over = False
+
+print("\n21.2: a phone's typing (Keys › Type on their computer)")
+typed = []
+pad = M.RemoteTypeSheet(lambda kind, fields: typed.append((kind,
+                                                          tuple(fields))))
+
+
+def keys_typed():
+    return [M.REMOTE_KEYS[f[0]] for kind, f in typed if kind == KEY and f[1]]
+
+
+def text_typed():
+    return "".join(f[0] for kind, f in typed if kind == TEXT)
+
+
+for text in ("Hel", "Hello", "Help"):       # the keyboard's word replaced
+    pad.field.text = text
+check("what a phone's keyboard writes goes as typed; a word it corrects "
+      "goes back as many keys and is typed again",
+      text_typed() == "Hellop" and keys_typed() == ["backspace"] * 2,
+      (text_typed(), keys_typed()))
+del typed[:]
+pad.field.dispatch("on_text_validate")
+check("its Enter is Enter there, and the field starts again",
+      keys_typed() == ["enter"] and pad.field.text == "" and
+      not text_typed(), typed)
+del typed[:]
+pad.field.text = "你好, x" * 20
+check("a long paste goes whole, in pieces a packet holds, letters no "
+      "keyboard there has too", text_typed() == "你好, x" * 20 and all(
+          len(f[0].encode()) <= M.REMOTE_TEXT_MAX for kind, f in typed
+          if kind == TEXT), [len(f[0].encode()) for _k, f in typed])
+pad.dismiss()
 
 # ---- the access list ---------------------------------------------------------------
 print("\nThe access list: who, until when, per identity")
@@ -1181,6 +1216,60 @@ check("Data saver on: bob's computer holds its screen to 1.5 Mbit/s",
 alice.set_remote_saver(False)
 check("…and off: no limit", settle(lambda: bob.call.engine.screen_cap == 0,
                                    4))
+
+print("\n21.2: the picture's size and rate, as the side controlling asks")
+engine_b = bob.call.engine
+check("Auto, from a computer: up to 1440 lines asked, at the controlled "
+      "computer's own rate", settle(lambda: engine_b.screen_ask == (1440, 0),
+                                    6), engine_b.screen_ask)
+alice.set_remote_view("remote_lines", 720)
+alice.set_remote_view("remote_fps", 60)
+check("720p at 60 a second chosen: bob's computer told at once",
+      settle(lambda: engine_b.screen_ask == (720, 60), 4), engine_b.screen_ask)
+check("...and its screen planned so, within its ceiling for them",
+      settle(lambda: (engine_b._vplanned.get("s") or (0,))[::2] == (720, 60),
+             6) and 0 < engine_b._vkbps["s"] <= M.screen_steps(720, 60)[0],
+      (engine_b._vplanned, engine_b._vkbps))
+alice.call.engine.send_rcmd({"op": "limit", "kbps": 0, "pt": 1, "h": 1000,
+                             "f": "60"})
+check("a size or a rate not offered is not taken: as before",
+      settle(lambda: engine_b.screen_ask == (0, 0), 4), engine_b.screen_ask)
+alice.set_remote_view("remote_lines", 0)
+alice.set_remote_view("remote_fps", 0)
+alice.set_remote_saver(True)
+check("Auto with Data saver: 1080 lines, and 1.5 Mbit/s at most",
+      settle(lambda: engine_b.screen_ask == (1080, 0) and
+             engine_b.screen_cap == M.REMOTE_SAVER_KBPS, 4),
+      (engine_b.screen_ask, engine_b.screen_cap))
+alice.set_remote_saver(False)
+alice.call.engine.send_rcmd({"op": "limit", "kbps": 0, "pt": 1})
+check("a Ferritext before 21.2 asks neither: 1080 lines at the computer's "
+      "own rate, as before", settle(lambda: engine_b.screen_ask == (0, 0), 4))
+M.MenuSheet = Menu
+sheet = M.RemoteKeysSheet(alice)
+texts = [w.text for w in sheet.walk() if isinstance(getattr(w, "text", None),
+                                                    str)]
+check("Keys: Picture size and Frame rate, with Data saver",
+      "Picture size" in texts and "Frame rate" in texts and
+      "Data saver" in texts and
+      any(t.startswith("Auto: up to 1440p") for t in texts), texts[-12:])
+menus.clear()
+M.choose_remote_lines(alice, lambda: None)
+M.choose_remote_rate(alice, lambda: None)
+check("...each a menu: Auto and the four sizes, each with the most it takes "
+      "while things move; Auto and three rates",
+      menus == [["Auto · up to 1440p", "480p · up to 2.3 Mbit/s",
+                 "720p · up to 4.3 Mbit/s", "1080p · up to 8 Mbit/s",
+                 "1440p · up to 12.3 Mbit/s"],
+                ["Auto · as their computer is set", "15 a second",
+                 "30 a second", "60 a second"]], menus)
+sheet = M.RemoteAccessSheet(bob)
+texts = [w.text for w in sheet.walk() if isinstance(getattr(w, "text", None),
+                                                    str)]
+check("Settings › Remote access: the same, under Computers you control",
+      any(t.upper() == "COMPUTERS YOU CONTROL" for t in texts) and
+      "Picture size" in texts and "Frame rate" in texts, texts[:30])
+M.MenuSheet = real_menu
 start = len(bob_done())
 alice.remote_keys(("ctrl", "shift", "escape"))
 check("Task Manager's keys: each down in order, then up in reverse",
@@ -1677,6 +1766,17 @@ check("typed text stays Unicode presses, whatever the two keyboards",
       fake.sent == [(0, 0x61, 4), (0, 0x61, 6), (0, 0x20AC, 4),
                     (0, 0x20AC, 6)], fake.sent)
 
+class Picture:
+    """Their picture, for 21.2's keys below: the window's right two thirds."""
+    on_drawn = None
+
+    def rect(self):
+        return (M.Window.width / 3, 0, M.Window.width * 2 / 3, M.Window.height)
+
+    def unzoom(self):
+        pass
+
+
 if sys.platform.startswith("linux") and os.environ.get("DISPLAY") and \
         ctypes.util.find_library("Xtst"):
     print("\nX11: the pointer, a button, a key and typed text (Xvfb)")
@@ -1782,6 +1882,125 @@ if sys.platform.startswith("linux") and os.environ.get("DISPLAY") and \
     check("closed: the spare keys put back as no key",
           spares and all(first_sym(code) == 0 for code in spares))
     Window.remove_widget(field)
+
+    print("\n21.2: a controller's keys, pressed for real over their picture")
+    # The owner (27 Nov): a computer controlling another typed nothing
+    # there. Kivy hears what keys type only while something holds the
+    # window's keyboard, and a text field here let go of it as it lost
+    # focus; RemoteSurface now holds it while the pointer is over their
+    # picture. Real presses (XTEST) into this window, through Kivy's own
+    # events, to the events sent.
+    sent = []
+    surface = M.RemoteSurface(Picture(), lambda kind, fields: sent.append(
+        (time.monotonic(), kind, tuple(fields))), size=Window.size)
+    local = TextInput(size_hint=(None, None), size=(200, 60), pos=(10, 10))
+    Window.add_widget(local)
+    Window.add_widget(surface)
+    keys = M.X11Injector()
+
+    def settle(frames=4):
+        for _ in range(frames):
+            tick()
+
+    def point(x):
+        """The pointer to x across the window, moved so it is heard."""
+        keys.move(*share(x + 4, Window.height // 2))
+        settle(2)
+        keys.move(*share(x, Window.height // 2))
+        settle(3)
+
+    def text_sent():
+        return "".join(f[0] for _t, kind, f in sent if kind == TEXT)
+
+    def keys_sent():
+        return [(M.REMOTE_KEYS[f[0]], f[1]) for _t, kind, f in sent
+                if kind == KEY]
+
+    local.focus = True                # a field used here, as before a session
+    settle()
+    keys.text("hi")
+    wait_until(lambda: local.text == "hi", 3, tick=tick)
+    local.focus = False
+    settle()
+    surface.start()
+    point(Window.width * 2 // 3)
+    line = "Hello, World! 1+1=2 ~|\\ <x> é你"
+    keys.text(line)
+    wait_until(lambda: text_sent() == line, 5, tick=tick)
+    check("after a text field here had focus, what is typed over their "
+          "picture goes to them: capitals, digits, signs, letters the layout "
+          "lacks", text_sent() == line and local.text == "hi",
+          (text_sent(), local.text))
+    check("…capitals with Shift held there and let go",
+          ("shift", 1) in keys_sent() and keys_sent()[-1] == ("shift", 0),
+          keys_sent()[:6])
+    sent.clear()
+    named = ("enter", "backspace", "tab", "escape", "left", "up", "home",
+             "end", "delete", "pagedown", "f5")
+    for name in named:
+        keys.key(name, True)
+        keys.key(name, False)
+    wait_until(lambda: len(keys_sent()) == 2 * len(named), 3, tick=tick)
+    check("the keys of moving about and editing, each down and up, in order",
+          keys_sent() == [(n, d) for n in named for d in (1, 0)] and
+          not text_sent(), (keys_sent(), text_sent()))
+    sent.clear()
+    keys.key("ctrl", True)
+    keys.key("c", True)
+    keys.key("c", False)
+    keys.key("ctrl", False)
+    wait_until(lambda: len(keys_sent()) == 4, 3, tick=tick)
+    check("Ctrl+C goes as the shortcut's keys, not as typed text",
+          keys_sent() == [("ctrl", 1), ("c", 1), ("c", 0), ("ctrl", 0)] and
+          not text_sent(), (keys_sent(), text_sent()))
+    sent.clear()
+    local.focus = True                # a field here takes the keyboard and
+    settle()                          # lets it go; the pointer stays over
+    local.focus = False
+    settle()
+    keys.text("qw")
+    wait_until(lambda: text_sent() == "qw", 3, tick=tick)
+    check("a field here took the keyboard and let it go, the pointer still "
+          "over their picture: the keyboard is held again, and what is typed "
+          "goes to them", text_sent() == "qw" and not keys_sent(),
+          (keys_sent(), text_sent()))
+    sent.clear()
+    point(Window.width // 6)
+    keys.text("zz")
+    keys.key("enter", True)
+    keys.key("enter", False)
+    settle(10)
+    check("off their picture, the keys are this app's: none go to them",
+          not [e for e in sent if e[1] in (KEY, TEXT)], sent)
+    point(Window.width * 2 // 3)
+    waits = []
+    for n in range(40):               # at moments the frames do not know
+        sent.clear()
+        time.sleep((n * 7 % 17) / 1000)
+        began = time.monotonic()
+        keys.text("abcdefghij"[n % 10])
+        wait_until(lambda: text_sent(), 2, tick=tick)
+        if sent:
+            waits.append((sent[0][0] - began) * 1000)
+    waits.sort()
+    middle = waits[len(waits) // 2] if waits else None
+    slowest = waits[int(len(waits) * .95)] if waits else None
+    print(f"  a key pressed to its event sent: median {middle:.1f} ms, "
+          f"95% {slowest:.1f} ms ({len(waits)} keys; the wait is the next "
+          "of 60 frames a second)" if waits else "  no key timed")
+    check("each key goes within a few frames of its press",
+          len(waits) == 40 and slowest < 100, waits[-3:])
+    surface.stop()
+    settle()
+    local.focus = True
+    settle()
+    keys.text("ok")
+    wait_until(lambda: local.text.endswith("ok"), 3, tick=tick)
+    check("control ended: this app's own field takes typing again",
+          local.text.endswith("ok"), local.text)
+    keys.close()
+    Window.remove_widget(surface)
+    Window.remove_widget(local)
 elif sys.platform == "win32":
     print("\nWindows: the cursor moved and read back (SendInput)")
     user32 = ctypes.windll.user32
@@ -1813,6 +2032,88 @@ elif sys.platform == "win32":
           "injector's shares, with a shape it is known by",
           seen is not None and seen[0] in M.POINTER_SHAPES and
           abs(seen[1] - 32768) <= 64 and abs(seen[2] - 32768) <= 64, seen)
+
+    print("\n21.2: a controller's typing over their picture, as Windows "
+          "gives it to the window (WM_CHAR)")
+    # The owner's computers run Windows. Windows hands a window what keys
+    # type as WM_CHAR, which SDL makes Kivy's typing only while something
+    # holds the window's keyboard, as on X11 (above, real keys): a text
+    # field here that lost focus let go of it. Posted to this window, they
+    # need it in front of no other; the pointer is put over their picture
+    # as SDL tells Kivy it moved.
+    from kivy.core.window import Window
+    from kivy.uix.textinput import TextInput
+    user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                    ctypes.c_size_t, ctypes.c_ssize_t]
+
+    def tick():
+        Clock.tick()
+        Window.mainloop()               # the window's own messages, read
+
+    def settle(frames=4):
+        for _ in range(frames):
+            tick()
+
+    def typed(text):
+        hwnd = Window.get_window_info().window
+        for char in text:               # each one of UTF-16's units
+            user32.PostMessageW(hwnd, 0x0102, ord(char), 1)   # WM_CHAR
+
+    settle(10)
+    sent = []
+    surface = M.RemoteSurface(Picture(), lambda kind, fields: sent.append(
+        (kind, tuple(fields))), size=Window.size)
+    local = TextInput(size_hint=(None, None), size=(200, 60), pos=(10, 10))
+    Window.add_widget(local)
+    Window.add_widget(surface)
+
+    def text_sent():
+        return "".join(f[0] for kind, f in sent if kind == TEXT)
+
+    local.focus = True                # a field used here, as before a session
+    settle()
+    typed("hi")
+    wait_until(lambda: local.text == "hi", 3, tick=tick)
+    check("a text field here takes what Windows gives it as typed",
+          local.text == "hi", local.text)
+    local.focus = False
+    settle()
+    surface.start()
+    Window.mouse_pos = (Window.width * 2 / 3, Window.height / 2)
+    settle()
+    line = "Hello, World! 1+1=2 ~|\\ <x> é你"
+    typed(line)
+    wait_until(lambda: text_sent() == line, 5, tick=tick)
+    check("after a text field here had focus, what is typed over their "
+          "picture goes to them", text_sent() == line and local.text == "hi",
+          (text_sent(), local.text))
+    sent.clear()
+    local.focus = True                # a field here takes the keyboard and
+    settle()                          # lets it go; the pointer stays over
+    local.focus = False
+    settle()
+    typed("qw")
+    wait_until(lambda: text_sent() == "qw", 3, tick=tick)
+    check("a field here took the keyboard and let it go, the pointer still "
+          "over their picture: what is typed goes to them",
+          text_sent() == "qw", text_sent())
+    sent.clear()
+    Window.mouse_pos = (Window.width / 6, Window.height / 2)
+    settle()
+    typed("zz")
+    settle(10)
+    check("off their picture, what is typed is this app's: none goes to them",
+          not text_sent(), text_sent())
+    surface.stop()
+    settle()
+    local.focus = True
+    settle()
+    typed("ok")
+    wait_until(lambda: local.text.endswith("ok"), 3, tick=tick)
+    check("control ended: this app's own field takes typing again",
+          local.text.endswith("ok"), local.text)
+    Window.remove_widget(surface)
+    Window.remove_widget(local)
 else:
     print("\n(no X11 with XTEST, and not Windows: the real injector is not "
           "tried here)")

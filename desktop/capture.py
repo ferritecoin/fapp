@@ -111,7 +111,11 @@ SCREENS = ("chats", "chats_pressed", "menu", "chat", "call_refused", "chat_info"
            # controlling a computer from afar: its band when it shows a
            # security screen, Keys, Ctrl+Alt+Del's, its programs, a
            # restart; and which of two computers
-           "remote_checklist", "remote_note", "remote_keys", "remote_cad",
+           "remote_checklist", "remote_view", "remote_note", "remote_keys",
+           "remote_keys_view", "remote_cad",
+           # (21.2, VIEW212: remote_view and remote_keys_view, the size and
+           # rate asked in Remote access and in Keys; an older version
+           # shows This computer, and Data saver)
            "remote_programs", "remote_restart", "remote_computers",
            # 19.0 (PINS26): a chat's pinned messages: the bar, the list
            "pin_bar", "pins_sheet",
@@ -2489,9 +2493,14 @@ STEPS = [
     (lambda: scroll_sheet_to("Before you leave",       # 19.0's: after it
                              "After a restart or a power cut"), 0.5,
      "remote_checklist"),
+    # 21.2's Computers you control, by its first row (a section's head is
+    # not a Label); an older version's This computer
+    (lambda: scroll_sheet_to("Picture size", "Smoother screen"), 0.5,
+     "remote_view"),
     (close_sheets, 0.3, None),
     (lambda: remote_191("note"), 1.0, "remote_note"),
     (lambda: remote_191("keys"), 0.8, "remote_keys"),
+    (lambda: scroll_sheet_to("Data saver"), 0.5, "remote_keys_view"),
     (close_sheets, 0.3, None),
     (lambda: remote_191("cad"), 0.8, "remote_cad"),
     (close_sheets, 0.3, None),

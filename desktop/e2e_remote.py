@@ -55,6 +55,9 @@ WINDOWS = sys.platform == "win32"
 #: Where the target window is put, and its colour (found in the picture).
 TARGET = {"left": 16, "top": 16, "width": 440, "height": 300}
 MAGENTA = (1.0, 0.0, 1.0)
+#: 21.2: F9 turns the target green, and back (Kivy's key code for it): a
+#: key's effect, timed until the controller's picture shows it.
+GREEN, FLIP_KEY = (0.0, 0.8, 0.0), 290
 
 
 def load_main(home: Path, server: str):
@@ -179,6 +182,7 @@ def target(log_file: str) -> None:
                 on_key_down=lambda _w, key, _s, _c, mods: say(
                     "key", key=key, mods=sorted(mods)),
                 on_request_close=self._close)
+            Window.bind(on_key_down=self._flip)
             say("up", x=0, y=0, button="none", mods=[],
                 left=Window.left, top=Window.top, size=list(Window.size))
             return root
@@ -186,6 +190,13 @@ def target(log_file: str) -> None:
         def _focus(self, field, focused):
             if not focused:                 # a click outside it took it
                 field.focus = True
+
+        def _flip(self, _w, key, *_a):
+            if key == FLIP_KEY:
+                green = Window.clearcolor[1] < 0.5
+                Window.clearcolor = (GREEN if green else MAGENTA) + (1,)
+                Window.canvas.ask_update()   # drawn at once, not at the
+                                             # caret's next blink
 
         def _close(self, *_a, **_k):
             say("close")
@@ -897,6 +908,52 @@ def run(M, alice, A, B, relay, port, procs, start_away, away_up, wait, pump,
               wait(lambda: any(e["key"] == code and "ctrl" in e["mods"]
                                for e in events("key", mark)), 5),
               str([(e["key"], e["mods"]) for e in events("key", mark)]))
+
+    print("\nA key's effect seen back: the round trip a person feels typing")
+    # 21.2 (the owner, 27 Nov: "check ... if our latency is acceptable"):
+    # a key sent until the picture decoded here shows what it did, read
+    # from the picture's own bytes every 2 ms. Within it: the key put in
+    # there, the window's next frame, the screen read (30 or 60 a
+    # second), coded, carried, decoded; not this side's own frame.
+    video = alice.call_video(False)
+
+    def seen_green():
+        latest = [got for (_who, track), got in
+                  list(video.receiver._latest.items()) if track == "s"] \
+            if video is not None else []
+        if not latest:
+            return None
+        _serial, data, w, h, _fmt = latest[-1]
+        x = min(w - 1, round((spot[0] - left) / wide * w))
+        y = min(h - 1, round((spot[1] - top) / high * h))
+        r, g, b = data[(y * w + x) * 3:(y * w + x) * 3 + 3]
+        return g > 150 and r < 100 and b < 100
+
+    def round_trips(times):
+        took = []
+        for n in range(times):
+            want = not seen_green()
+            rest(0.3 + (n * 7 % 10) / 50)        # settled; at any moment
+            began = time.monotonic()
+            key("f9")
+            end = began + 3.0
+            while time.monotonic() < end and seen_green() != want:
+                pump()
+                time.sleep(0.002)
+            if seen_green() == want:
+                took.append((time.monotonic() - began) * 1000)
+        return sorted(took)
+    for rate in (0, 60):
+        alice.set_remote_view("remote_fps", rate)
+        rest(2.0)
+        took = round_trips(12)
+        name = "their computer's own rate" if not rate else f"{rate} a second"
+        middle = took[len(took) // 2] if took else 0
+        TIMES[f"key seen, {name}"] = middle / 1000
+        check(f"a key's effect seen here, {name}: median {middle:.0f} ms, "
+              f"slowest {took[-1] if took else 0:.0f} ({len(took)} of 12)",
+              len(took) == 12 and middle < 400, took)
+    alice.set_remote_view("remote_fps", 0)
 
     if WINDOWS:
         print("\nThe programs open on it: listed, and one closed")

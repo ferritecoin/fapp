@@ -1255,16 +1255,24 @@ erin = make_party("erin", relay)
 E = erin.keys.address
 parties[E] = erin
 erin.store.upsert_contact(A, alice.keys.username, alice.keys.public_key_hex)
+
+
+def delivered_until(cond):
+    """Deliver what the relay holds until `cond` holds: a send runs on its
+    own thread, and the relay may hold other mail first (alice's receipts,
+    turned on above), so mail there is not yet the mail awaited."""
+    return wait_for(lambda: (deliver(relay, parties), cond())[1])
+
+
 erin.send_text(A, "a great offer")
-wait_for(lambda: relay.mail)
-deliver(relay, parties)
+delivered_until(lambda: alice.store.is_request(E))
 alice.decline_request(E)
 check("declining removes the request without blocking them",
       not any(c["peer"] == E for c in alice.store.conversations(me=A)) and
       not alice.store.is_blocked(E) and alice.store.is_request(E))
 erin.send_text(A, "a greater offer")
-wait_for(lambda: relay.mail)
-deliver(relay, parties)
+delivered_until(lambda: any(c["peer"] == E
+                            for c in alice.store.conversations(me=A)))
 check("...so if they write again, it is a request again",
       next(c for c in alice.store.conversations(me=A)
            if c["peer"] == E)["request"])

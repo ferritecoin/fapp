@@ -240,7 +240,7 @@ plans = []
 eng = M.CallEngine(os.urandom(16).hex(), os.urandom(8), 0, None, "",
                    on_event=lambda kind, value: plans.append(value)
                    if kind == "video_plan" else None)
-eng.media = {"flags": 2, "shows": {}}                  # this camera on
+eng.path, eng.media = "direct", {"flags": 2, "shows": {}}   # camera on
 
 
 def drawn_at(size, now):
@@ -256,6 +256,38 @@ back = drawn_at((1280, 720), 106.0)
 check("drawn at 720 lines it goes at 720p; not drawn, at the least rung "
       "(360p); drawn again, at 720p at once, not a rung every six seconds",
       (big, hidden, back) == (720, 360, 720), (big, hidden, back))
+eng.sock.close()
+
+print("\n21.2.1: a screen while nothing is heard from the other side")
+plans = []
+eng = M.CallEngine(os.urandom(16).hex(), os.urandom(8), 0, None, "",
+                   on_event=lambda kind, value: plans.append(value)
+                   if kind == "video_plan" else None)
+eng.media, eng.screen_ask = {"flags": 4, "shows": {}}, (1440, 30)
+eng.their_media = {"shows": {"v": (0, 0), "s": (2560, 1440)}, "whole": 0,
+                   "lost": 0, "decoders": ["h264"]}
+eng.path = "ws"
+eng._adapt_video(100.0)
+on_ws = plans[-1][1][2]
+eng.path = None                     # as _tick sets it after 2.5 s unheard
+steps = []
+for at in (102.0, 104.0, 106.0, 108.0):   # four checks, counts unchanged
+    eng._adapt_video(at)
+    steps.append(eng._sstep)
+check("over the WebSocket, and with nothing heard for 2.5 s, the ladder's "
+      "least (500 kbit/s), not 1440's 12,300 (21.2.0's \"Reconnecting…\" "
+      "for good)", on_ws == M.VIDEO_LADDER[0].kbps and
+      plans[-1][1][2] == M.VIDEO_LADDER[0].kbps, plans)
+check("...and a step down each check while nothing is heard (silence is "
+      "loss), not up as if clean", steps == [1, 2, 3, 4], steps)
+seen = []
+eng._adapt_video = lambda now: seen.append(eng.path)
+eng.keys = types.SimpleNamespace(seal=lambda *_a: b"")
+eng._send_ws = lambda *_a: True
+eng._rx["ws"] = 200.0
+eng._tick(200.0)
+check("...and the tick the first packet comes in, the plan already sees "
+      "the way it came by", seen == ["ws"], seen)
 eng.sock.close()
 
 print("\nSomeone leaving while new tiles are shown")
@@ -1671,6 +1703,7 @@ plans = []
 planner = M.CallEngine(os.urandom(16).hex(), os.urandom(8), 0, None, "",
                        on_event=lambda k, v: plans.append((k, v)),
                        audio_factory=M.CallAudio)
+planner.path = "direct"                  # no limit from the way
 planner._plan_screen(0.0, "h264", time.monotonic())
 check("...and a 1-to-1 call's plan for it says 60 a second",
       plans and plans[-1][0] == "video_plan" and plans[-1][1][1][1] == 60,
@@ -1696,5 +1729,99 @@ grab = types.SimpleNamespace(capture=desk, source=found[0], pointer=True,
 M.FfmpegVideoCoder._apply_pointer(grab)
 check("...the service's helper is told, without opening anything again",
       desk.pointer is False and grab.capture is desk)
+
+print("\n21.2: the size and rate a side controlling it asks for, and the bits")
+check("1080 lines at 30 a second keep 19.0.1's steps, 8 Mbit/s down to 0.6",
+      M.screen_steps(1080, 30) == M.SCREEN_STEPS, M.screen_steps(1080, 30))
+tops = {(n, f): M.screen_steps(n, f)[0] for n in M.REMOTE_LINES
+        for f in M.REMOTE_RATES}
+share = (1440 / 1080) ** 1.5 * 2 ** .6        # 1440 lines, 60 a second
+check("each size and rate its own ceiling: more for more lines and more "
+      "pictures, each step the same share of it (to 100 kbit/s)",
+      tops[(480, 30)] < tops[(720, 30)] < tops[(1080, 30)] <
+      tops[(1440, 30)] and tops[(1080, 15)] < tops[(1080, 30)] <
+      tops[(1080, 60)] and all(
+          0 <= b * share - a < 100 for a, b in zip(
+              M.screen_steps(1440, 60), M.SCREEN_STEPS)),
+      (tops, M.screen_steps(1440, 60)))
+plans.clear()
+planner._vplanned.clear()
+planner.screen_ask = (1440, 60)
+planner._plan_screen(0.0, "h264", time.monotonic())
+check("asked 1440 lines at 60 a second: planned so, at that ceiling",
+      plans[-1][1][1] == (1440, 60, tops[(1440, 60)]), plans[-1:])
+planner.screen_cap = M.REMOTE_SAVER_KBPS
+planner._plan_screen(0.0, "h264", time.monotonic())
+check("...Data saver's limit still holds", plans[-1][1][1][2] ==
+      M.REMOTE_SAVER_KBPS, plans[-1:])
+planner.screen_cap, planner.screen_ask = 0, (0, 0)
+planner._vplanned.clear()
+planner._plan_screen(0.0, "h264", time.monotonic())
+check("asked nothing (a Ferritext before 21.2): 1080 lines, 8 Mbit/s, the "
+      "computer's own rate", plans[-1][1][1] == (1080, M.screen_fps(), 8000),
+      plans[-1:])
+for prefs, want in (({}, (1440, 0)), ({"remote_saver": True}, (1080, 0)),
+                    ({"remote_lines": 720, "remote_fps": 15}, (720, 15)),
+                    ({"remote_lines": 999, "remote_fps": 25}, (1440, 0))):
+    for key in ("remote_saver", "remote_lines", "remote_fps"):
+        M.save_pref(key, prefs.get(key))
+    word = M.remote_limit_word()
+    if (word["h"], word["f"]) != want:
+        break
+check("the word a computer controlling asks with: Auto 1440 lines, 1080 "
+      "with Data saver, what was chosen, Auto for a choice not offered",
+      (word["h"], word["f"]) == want and word["op"] == "limit", (prefs, word))
+for key in ("remote_saver", "remote_lines", "remote_fps"):
+    M.save_pref(key, None)
+real_android, real_mobile = M.IS_ANDROID, M.IS_MOBILE
+M.IS_ANDROID = M.IS_MOBILE = True
+boxes = []
+for lines in (0, 480, 1440):
+    M.save_pref("remote_lines", lines or None)
+    boxes.append(tuple(round(v) for v in M.video_box((2560, 1440), "s")))
+M.IS_ANDROID, M.IS_MOBILE = real_android, real_mobile
+M.save_pref("remote_lines", None)
+check("a phone draws a computer's screen at 720 lines, as before (Auto, or "
+      "less chosen; its decoder still gives a 1080-line picture whole), or "
+      "at the size chosen above that", boxes == [
+          (1280, 720), (1280, 720), (2560, 1440)], boxes)
+grab = M.FfmpegVideoCoder(found[0])
+opened = grab.capture
+grab.set_plan([(0, 1080, 15, 3000)], "h264")
+grab._apply_rate()
+check("asked 15 a second: FFmpeg's grab opened again at 15 (less read and "
+      "compared), 30 and 15 behind it", grab.capture is not opened and
+      [o["framerate"] for o in grab.source.options] == ["15", "30"] and
+      grab._rate == 15, grab.source.options)
+grab.set_plan([(0, 1080, 60, 3000)], "h264")
+grab._apply_rate()
+check("...asked 60: opened again at 60", [o["framerate"] for o in
+                                          grab.source.options] ==
+      ["60", "30", "15"], grab.source.options)
+again = grab.capture
+grab.set_plan([(0, 720, 60, 2000)], "h264")
+grab._apply_rate()
+check("...a new size at the same rate opens nothing again",
+      grab.capture is again)
+grab.close()
+desk = M.DeskCapture(found[0])
+held = types.SimpleNamespace(capture=desk, source=found[0], _rate=desk.fps,
+                             plan=[(0, 1080, 15, 3000)],
+                             _lock=threading.Lock())
+M.FfmpegVideoCoder._apply_rate(held)
+check("...the service's helper is told its rate", desk.fps == 15)
+test = M.FfmpegVideoCoder(M.video_sources("screen")[0])     # 1920x1080
+test.set_plan([(0, 1440, 30, tops[(1440, 30)])], "h264")
+coded = []
+for _ in range(20):
+    coded += test.poll(1.0)
+    if coded:
+        break
+made = test._coders.get(0)
+test.close()
+check("asked 1440 lines of a 1080-line screen: its own 1080 sent (never "
+      "more), at 1080's ceiling, not 1440's", made is not None and
+      made[0].size == (1920, 1080) and made[0].kbps == tops[(1080, 30)],
+      made and (made[0].size, made[0].kbps))
 
 finish()
