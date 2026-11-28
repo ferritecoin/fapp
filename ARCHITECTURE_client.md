@@ -669,6 +669,11 @@ caps it too (`_video_budget`): none straight, the relay's limit less the
 sound through it, and the ladder's least over the WebSocket or while
 nothing is heard (21.2.1: silence is no limit and no clean seconds;
 `_tick` judges the way before the pictures are planned).
+21.2.2: `VideoSender._pace` sends a picture's first `VIDEO_BURST` pieces
+at once and the rest no faster than `VIDEO_PACE` times its plan's rate (a
+token bucket), so that a large key frame does not overflow a socket or a
+router's queue, where one piece lost loses the whole picture; a call's
+socket is made by `call_socket`, with 1 MB buffers (Windows gives 64 KB).
 
 **20.0.** *A call that hears nothing* is kept `CALL_DROP_SECONDS` (two
 minutes): while quiet the engine registers with the relay every

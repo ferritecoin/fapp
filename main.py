@@ -2506,7 +2506,7 @@ REQUIRE_TLS = _os.environ.get("FEXT_REQUIRE_TLS", "") not in ("", "0", "false")
 
 APP_NAME = "Ferritext"
 #: Must equal `version` in buildozer.spec — CI refuses to build if not.
-APP_VERSION = "21.2.1"
+APP_VERSION = "21.2.2"
 
 # The identity/QR payload keeps carrying the ORIGINAL tag. It is wire data
 # that older clients already produce and consume, so renaming the app must
@@ -10909,6 +10909,24 @@ class CallRefused(Exception):
     13.4's 403 restricted); its words, as restricted_text says them."""
 
 
+#: 21.2.2: a call's socket holds this much, each way (Windows gives 64 KB,
+#: some sixty pieces of a picture; Linux keeps to its own most).
+CALL_SOCKET_BYTES = 1 << 20
+
+
+def call_socket() -> socket.socket:
+    """A call's UDP socket: any port, not blocking, its buffers widened."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, option, CALL_SOCKET_BYTES)
+        except OSError:
+            pass
+    sock.bind(("0.0.0.0", 0))
+    sock.setblocking(False)
+    return sock
+
+
 class LoopWaker:
     """21.0 (NEXT29): wakes a call's loop from another thread at once (a
     packet the WebSocket handed over waited for the loop's select, up to
@@ -10995,9 +11013,7 @@ class CallEngine(threading.Thread):
         self.relay, self.ticket = relay, ticket
         self._on_event, self._send_ws = on_event, send_ws
         self._audio_factory = audio_factory or call_audio
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("0.0.0.0", 0))
-        self.sock.setblocking(False)
+        self.sock = call_socket()                  # 21.2.2: its buffers
         self.port = self.sock.getsockname()[1]
         self._waker = LoopWaker()                # 21.0: ws_packet's
         self.keys: Optional[CallKeys] = None
@@ -12267,9 +12283,7 @@ class RoomEngine(threading.Thread):
         self.relay, self.ticket = relay, ticket
         self._on_event, self._send_ws = on_event, send_ws
         self._audio_factory = audio_factory or call_audio
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("0.0.0.0", 0))
-        self.sock.setblocking(False)
+        self.sock = call_socket()                  # 21.2.2: its buffers
         self._waker = LoopWaker()                # 21.0: ws_packet's
         self._aead = AESGCM(media_key)
         self._seq = {track: 0 for track in ROOM_TRACK.values()}
@@ -12705,6 +12719,12 @@ VIDEO_CODECS = ("av1", "hevc", "h264")                    # best first
 VIDEO_CODEC_IDS = {"h264": 1, "hevc": 2, "av1": 3}
 VIDEO_PIECE_BYTES = 1000
 VIDEO_MAX_PIECES = 600              # a picture of 600 kB at the most
+#: 21.2.2: a picture's pieces at once, at the most; the rest follow at
+#: VIDEO_PACE times its plan's rate (VideoSender._pace). A key frame of a
+#: 1440-line screen is 100 to 300 pieces: more than a Windows socket holds
+#: (64 KB), or a home router's queue, or what the relay keeps for a
+#: WebSocket (200), and one piece lost loses the whole picture.
+VIDEO_BURST, VIDEO_PACE = 32, 1.5
 VIDEO_KEY_EVERY = 10.0              # seconds: a key frame at least this often
 #: 19.0.1 (MOBILE191, the owner's 22 Nov note: remote work over mobile
 #: data). A shared screen is coded only when it changes (FfmpegVideoCoder:
@@ -14086,6 +14106,8 @@ class VideoSender(threading.Thread):
         self._numbers: dict = {}            # layer -> its next picture
         self._halt = threading.Event()
         self.pictures = self.bytes = 0
+        self._room = float(VIDEO_BURST * VIDEO_PIECE_BYTES)   # 21.2.2: _pace
+        self._at = time.monotonic()
 
     def run(self) -> None:
         try:
@@ -14102,11 +14124,29 @@ class VideoSender(threading.Thread):
             flags = layer | (VIDEO_KEY if key else 0)
             cid = VIDEO_CODEC_IDS[codec]
             for i, piece in enumerate(pieces):
+                self._pace(len(piece))
                 self.emit(layer, flags | (VIDEO_START if i == 0 else 0),
                           _VIDEO_PIECE.pack(cid, flags, number, i,
                                             len(pieces)) + piece)
             self.pictures += 1
             self.bytes += len(data)
+
+    def _pace(self, size: int) -> None:
+        """21.2.2: VIDEO_BURST pieces at once, then no faster than
+        VIDEO_PACE times what the coder's plan sends a second (a token
+        bucket), so that a large picture comes over whole. A picture of a
+        quarter of a second's bits (the screen's SCREEN_VBV) takes a sixth
+        of one; typing's small pictures are never held."""
+        rate = sum(p[-1] for p in getattr(self.coder, "plan", None) or [])
+        if rate <= 0:
+            return
+        rate *= 125 * VIDEO_PACE                     # kbit/s to bytes/s
+        now = time.monotonic()
+        self._room = min(VIDEO_BURST * VIDEO_PIECE_BYTES,
+                         self._room + (now - self._at) * rate) - size
+        self._at = now
+        if self._room < 0:
+            self._halt.wait(-self._room / rate)
 
     def stop(self) -> None:
         self._halt.set()

@@ -12,6 +12,7 @@ gives FFmpeg's moving test picture for the camera and the screen.
 """
 import importlib.util
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -289,6 +290,56 @@ eng._tick(200.0)
 check("...and the tick the first packet comes in, the plan already sees "
       "the way it came by", seen == ["ws"], seen)
 eng.sock.close()
+
+print("\n21.2.2: a large picture's pieces paced, a call's socket widened")
+
+
+class Planned:
+    """A coder that hands out one picture, of `size` bytes, once."""
+
+    def __init__(self, size, kbps):
+        self.plan = [(0, 1440, 30, kbps)]
+        self.size = size
+
+    def poll(self, _timeout):
+        size, self.size = self.size, 0
+        return [(0, "h264", True, bytes(size))] if size else []
+
+
+def sent_at(size, kbps):
+    """When each piece of one picture of `size` bytes went, from the first."""
+    times = []
+    sender = M.VideoSender("s", Planned(size, kbps),
+                           lambda *_a: times.append(time.monotonic()))
+    sender._send(sender.coder.poll(0))
+    return [t - times[0] for t in times]
+
+
+key = sent_at(230 * M.VIDEO_PIECE_BYTES, 8000)      # a 1440-line key frame
+typing = sent_at(20 * M.VIDEO_PIECE_BYTES, 8000)
+want = (230 - M.VIDEO_BURST) * M.VIDEO_PIECE_BYTES / (
+    8000 * 125 * M.VIDEO_PACE)
+check("a key frame of 230 pieces at an 8 Mbit/s plan: its first "
+      f"{M.VIDEO_BURST} at once, the rest at 1.5 times the plan "
+      f"({want * 1000:.0f} ms in all, not a burst a socket or the relay "
+      "drops the end of)",
+      len(key) == 230 and key[M.VIDEO_BURST - 1] < 0.01 and
+      0.8 * want <= key[-1] <= want + 0.05,
+      (len(key), key[M.VIDEO_BURST - 1], key[-1]))
+check("...typing's small picture (20 pieces) goes at once",
+      len(typing) == 20 and typing[-1] < 0.01, typing[-1:])
+plain = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+wide = M.call_socket()
+check("a call's socket asks for 1 MB each way (more than the system's "
+      "own, where the system allows it)",
+      all(wide.getsockopt(socket.SOL_SOCKET, o) >=
+          plain.getsockopt(socket.SOL_SOCKET, o)
+          for o in (socket.SO_RCVBUF, socket.SO_SNDBUF)) and
+      not wide.getblocking(),
+      [wide.getsockopt(socket.SOL_SOCKET, o) for o in
+       (socket.SO_RCVBUF, socket.SO_SNDBUF)])
+plain.close()
+wide.close()
 
 print("\nSomeone leaving while new tiles are shown")
 survived = []

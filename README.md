@@ -22,13 +22,13 @@ same key (see [Release signing](#release-signing)).
 
 Every push to the default branch is tested and built, and each new version is
 published to a GitHub Release, whose files never change afterwards. Open the
-**Releases** page (or the **`v21.2.1`** tag) and take:
+**Releases** page (or the **`v21.2.2`** tag) and take:
 
 | Asset | For |
 | --- | --- |
-| `Ferritext-21.2.1.apk` | Android 5.0+ — sideload it via *Install unknown apps*, or `adb install -r`. Calls need Android 6 or later |
-| `Ferritext-21.2.1-windows.exe` | Windows 10 and 11 (64-bit) — the same app in one file, with nothing to install. Windows may say that it does not know the publisher: choose *More info*, then *Run anyway*. |
-| `Ferritext-21.2.1-desktop.py` | Windows / macOS / Linux — one file with its fonts and icons inside. Run it with Python 3.11+ after `pip install kivy requests websocket-client cryptography qrcode pillow`. |
+| `Ferritext-21.2.2.apk` | Android 5.0+ — sideload it via *Install unknown apps*, or `adb install -r`. Calls need Android 6 or later |
+| `Ferritext-21.2.2-windows.exe` | Windows 10 and 11 (64-bit) — the same app in one file, with nothing to install. Windows may say that it does not know the publisher: choose *More info*, then *Run anyway*. |
+| `Ferritext-21.2.2-desktop.py` | Windows / macOS / Linux — one file with its fonts and icons inside. Run it with Python 3.11+ after `pip install kivy requests websocket-client cryptography qrcode pillow`. |
 
 Each Actions run keeps them for a week too: the APK and the desktop file as
 the **`ferritext-release`** artifact, the executable as
@@ -57,12 +57,33 @@ QR code of the page's address, and the steps to install the app and keep
 it running.
 
 ```bash
-python3 tools/download_page.py Ferritext-21.2.1.apk site/ \
+python3 tools/download_page.py Ferritext-21.2.2.apk site/ \
     --url https://your.host/ferritext/        # then serve site/ there
 ```
 
 Relay 12.2.1 and later can serve the page too, at `/download/` on the
 relay's own address: whoever can reach the relay can reach it.
+
+## What's in 21.2.2
+
+A remote session's screen comes through again, and in under a second,
+over an ordinary home connection.
+
+**Remote access**
+
+- **The screen late, or never shown**: 21.2 sends a computer's screen at
+  1440p, and a whole picture of it (a key frame: the first, and each one
+  asked for after a loss) is 100 to 300 packets. They went out all at
+  once: more than Windows keeps for a program's socket (64 KB), or a home
+  router's queue on a slow upload, so the end of the picture was dropped
+  on the way. One packet lost loses the whole picture, the next one asked
+  for is as large, and the screen took seconds to show, or did not show at
+  all. Now a picture's first 32 packets go at once and the rest follow at
+  one and a half times the screen's rate (a sixth of a second for the
+  largest), and a call's socket holds 1 MB each way. Through the relay,
+  with Windows' socket size and a 10 Mbit/s upload: the first picture in
+  0.8 s (21.2.1: 5.0 s; 21.1.0: 3.1 s), and no packets dropped on the way
+  (21.2.1: about 500 in 20 seconds).
 
 ## What's in 21.2.1
 
