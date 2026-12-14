@@ -404,8 +404,29 @@ if WINDOWS:
             kernel32.CloseHandle(ctypes.c_void_p(process))
         return (f"in front: {title.value!r} ({kind.value}), "
                 f"process {pid.value} {image}")
+
+    def under(x: int, y: int) -> str:
+        """22.0: the window a click at (x, y) lands in (its root, as
+        Windows gives the click to it), for a failure's account: one above
+        the target there takes the click."""
+        _user32.WindowFromPoint.restype = ctypes.c_void_p
+        _user32.WindowFromPoint.argtypes = [_POINT]
+        _user32.GetAncestor.restype = ctypes.c_void_p
+        hwnd = _user32.WindowFromPoint(_POINT(int(x), int(y)))
+        hwnd = _user32.GetAncestor(ctypes.c_void_p(hwnd), 2) if hwnd \
+            else None                                       # GA_ROOT
+        if not hwnd:
+            return f"no window under {x},{y}"
+        title = ctypes.create_unicode_buffer(200)
+        kind = ctypes.create_unicode_buffer(200)
+        _user32.GetWindowTextW(ctypes.c_void_p(hwnd), title, 200)
+        _user32.GetClassNameW(ctypes.c_void_p(hwnd), kind, 200)
+        return f"under {x},{y}: {title.value!r} ({kind.value})"
 else:
     def front() -> str:
+        return ""
+
+    def under(x: int, y: int) -> str:
         return ""
 
     _x11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
@@ -440,6 +461,17 @@ def share(x: float, y: float) -> tuple:
     left, top, wide, high = screen()
     return (round((x - left) * 65535 / (wide - 1)),
             round((y - top) * 65535 / (high - 1)))
+
+
+def rows_colour(rows: bytes, w: int, h: int, x: int, y: int) -> tuple:
+    """(r, g, b) at (x, y) of a picture handed on as the decoder's own rows
+    (22.0, a computer's tile near its picture's size: I420, every row of Y,
+    then U beside V), by YUV_SHADER's sums."""
+    under = w * h + (y // 2) * w
+    luma = 1.164 * (rows[y * w + x] - 16)
+    u, v = rows[under + x // 2] - 128, rows[under + w // 2 + x // 2] - 128
+    return tuple(max(0, min(255, round(c))) for c in (
+        luma + 1.596 * v, luma - 0.392 * u - 0.813 * v, luma + 2.017 * u))
 
 
 # ---- processes -----------------------------------------------------------------
@@ -775,7 +807,9 @@ def run(M, alice, A, B, relay, port, procs, start_away, away_up, wait, pump,
         if tex is None:
             return None
         from PIL import Image
-        tex.save(str(out / "picture.png"), flipped=False)
+        # 22.0: the chip's picture of the decoder's rows (YuvPicture) holds
+        # its lowest row first; an RGB texture its top one (drawn flipped)
+        tex.save(str(out / "picture.png"), flipped=tex.tex_coords[1] == 0)
         image = Image.open(out / "picture.png").convert("RGB")
         x = round((spot[0] - left) / wide * image.width)
         y = round((spot[1] - top) / high * image.height)
@@ -814,6 +848,12 @@ def run(M, alice, A, B, relay, port, procs, start_away, away_up, wait, pump,
                            if e["kind"] in ("down", "up")] == [name, name], 5)
         got = [e for e in events(None, mark) if e["kind"] in ("down", "up")]
         where = got and abs(got[0]["x"] - 60) <= 2
+        if not (ok and where):
+            # 22.0: Devices run 72 lost the left button once on Windows,
+            # the pointer just moved there: say which window had it.
+            note(f"the pointer at {pointer()}", front(), under(*aim),
+                 f"their state: {getattr(alice.call, 'rc_state', None)}",
+                 *kept_log(home, 12))
         check(f"the {name} button, down and up, where it was aimed",
               ok and where, str(got))
     for dy, name in ((120, "scrolldown"), (-120, "scrollup")):
@@ -923,10 +963,13 @@ def run(M, alice, A, B, relay, port, procs, start_away, away_up, wait, pump,
             if video is not None else []
         if not latest:
             return None
-        _serial, data, w, h, _fmt = latest[-1]
+        _serial, data, w, h, fmt = latest[-1]
         x = min(w - 1, round((spot[0] - left) / wide * w))
         y = min(h - 1, round((spot[1] - top) / high * h))
-        r, g, b = data[(y * w + x) * 3:(y * w + x) * 3 + 3]
+        if fmt == "i420":     # 22.0: the decoder's own rows (YuvPicture's)
+            r, g, b = rows_colour(data, w, h, x, y)
+        else:
+            r, g, b = data[(y * w + x) * 3:(y * w + x) * 3 + 3]
         return g > 150 and r < 100 and b < 100
 
     def round_trips(times):

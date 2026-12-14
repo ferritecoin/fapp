@@ -4,7 +4,8 @@
 # its verdicts read from logcat, a screenshot and the logs kept in OUT_DIR.
 # The self-test's checks: call-classes, call-audio, codecs-encoders,
 # codecs-decoders, camera, (18.0) screen, (18.1) video-message, (18.2)
-# video-draw (a decoder's rows drawn by the graphics chip), (18.1) back:
+# video-draw (a decoder's rows drawn by the graphics chip), (22.0) scan (a
+# code read by ZXing from the luminance the scanner hands it), (18.1) back:
 # Android's Back key, pressed here, as the app took it, (21.1)
 # back-activity: a Back no view took (the activity's onBackPressed, given by
 # the self-test), (21.0) location (a GPS fix given

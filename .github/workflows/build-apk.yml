@@ -69,10 +69,13 @@ jobs:
 
       - name: Install a virtual display and the client's dependencies
         run: |
-          sudo apt-get update
+          # 22.0: each apt-get tried up to three times, 30 s apart (a
+          # mirror's 503 failed build run 183).
+          retry() { for n in 1 2 3; do "$@" && return; [ $n = 3 ] || sleep 30; done; return 1; }
+          retry sudo apt-get update
           # libopus0: calls are tested in Opus (v11), as computers with it
           # call; the APK builds its own (recipes/libopus).
-          sudo apt-get install -y --no-install-recommends \
+          retry sudo apt-get install -y --no-install-recommends \
             xvfb libgl1 libgl1-mesa-dri libmtdev1 xclip libopus0
           python -m pip install --upgrade pip
           # The client's packages at their pinned versions (coincurve too:
@@ -169,6 +172,9 @@ jobs:
           # computer left behind (its screen read, its input injected, a
           # crash and a restart played, the session regained).
           xvfb-run -a -s "-screen 0 1280x800x24" python3.13 desktop/e2e_remote.py main.py
+          # 22.0: remote sessions over poor links (desktop/netsim.py): 3 %
+          # lost, a slow upload, the asks dropped; judged on counts.
+          xvfb-run -a -s "-screen 0 1280x800x24" python3.13 desktop/e2e_link.py main.py
 
   build-windows:
     name: Nuitka (Windows EXE)
@@ -318,8 +324,11 @@ jobs:
 
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          # 22.0: each apt-get tried up to three times, 30 s apart (a
+          # mirror's 503 failed build run 183).
+          retry() { for n in 1 2 3; do "$@" && return; [ $n = 3 ] || sleep 30; done; return 1; }
+          retry sudo apt-get update
+          retry sudo apt-get install -y --no-install-recommends \
             build-essential ccache git zip unzip autoconf automake libtool \
             libltdl-dev pkg-config zlib1g-dev libncurses-dev cmake \
             libffi-dev libssl-dev

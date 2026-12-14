@@ -675,6 +675,103 @@ token bucket), so that a large key frame does not overflow a socket or a
 router's queue, where one piece lost loses the whole picture; a call's
 socket is made by `call_socket`, with 1 MB buffers (Windows gives 64 KB).
 
+**A piece lost is sent again (22.0; 1-to-1 calls, camera and screen).**
+Until 22.0 one piece lost lost its picture, and the key frame asked for
+then (120 to 190 pieces at 1,440 lines) was itself lost 7 times in 10 at
+1 % loss. Two apps that both say so in their media state
+(`CALL_MEDIA_FLAGS["repairs"]`) now mend pictures between them; with an
+app before 22.0, and in every room, the old path runs unchanged
+(`VideoAssembler.put`, `expire`).
+
+- *Asking.* A `VideoAssembler` that repairs (`gather`) keeps later
+  pictures waiting, in order, while one before them misses a piece, and
+  names what is missing (`asks`: pieces before the newest heard, a
+  picture's tail once its stream is quiet). `VideoReceiver._repair` sends
+  it every 10 ms as a `PKT_VNACK` (0x0B: the track, then picture, first
+  piece, how many). A picture missing longer than four round trips and
+  0.2 s (0.4 to 1.5 s) is given up and a key frame asked for, as before
+  (`expire_held`). Pictures handed on together are decoded and only the
+  last drawn. A sender whose asks are never answered is asked no more
+  for the call (`REPAIR_PROOF`).
+- *Answering.* `CallEngine.video_emit` keeps each piece it seals for
+  `VIDEO_KEEP` seconds (`KeptPieces`); a piece asked for is sealed anew
+  (a sequence number is never used twice) and sent from the engine's loop
+  through a bucket of its own (`_send_repairs`, `REPAIR_SHARE`), so the
+  thread that carries the sound never waits. One no longer kept makes a
+  key frame instead.
+- *Parity.* While the other side reports pieces missed, each picture
+  carries parity pieces (`VIDEO_PARITY`, `parity_pieces`): the XOR of each
+  group of its pieces, the groups interleaved so that a run of losses
+  costs each group one. The receiver rebuilds a group's one missing piece
+  at once (`VideoAssembler._rebuild`), with no round trip, and asks only
+  for what parity cannot rebuild. The group's size follows the share
+  reported (`_parity_size`); a clean way carries none.
+- *The rate.* PKT_MEDIA carries, after its 18 bytes, the pieces the
+  receiver knows of and those that did not come from their first sending.
+  With a peer that repairs that share decides (`_share`): under 2 % clean,
+  up to 10 % held (a lossy way is not a narrow one), above it down to what
+  the way carried (`_step_repaired`, `_rung_repaired`). A share starts at
+  `SCREEN_START` and climbs a step each clean second; a step the way could
+  not carry is not tried again for `REPAIR_RETRY`. The plan leaves room
+  within the way's budget for parity and pieces sent again
+  (`_video_room`). A picture of more than `VIDEO_MAX_PIECES` is not sent
+  (`VideoSender._refused`), and a screen's ceiling never exceeds
+  `SCREEN_MOST`.
+- *A narrow way.* A way that loses pieces and still carries what is sent
+  is mended; one that does not carry it is sent less. Narrow at a check
+  (the share at `REPAIR_DOWN` or more, or the delay grown): no parity
+  (`PARITY_NARROW`). A ceiling taken down for the share while the round
+  trip stands high starts again (`_start_again`): what was kept and what
+  waited to go again is let go (`KeptPieces.forget`), and one key frame
+  is made at the new ceiling. A rising share holds while the round trip
+  stands above its least (`RISE_HOLD`, `_way_delay`). Where a screen's
+  last step is not carried, its ceiling follows what the way carried,
+  down to `SCREEN_LEAST` (`_below`).
+- *The stream's end.* PKT_MEDIA also tells how many pictures were sent of
+  each track; a receiver that repairs asks for those it never heard of
+  (`VideoAssembler.told`), so the last picture before a screen goes still
+  is mended too.
+- *Input.* The input packet is sent again every 20 ms for the first tenth
+  of a second after an event (`_resend_input`).
+
+**A still screen (22.0).** After a change a screen is coded on only until
+x264 has nothing left to sharpen: a picture coded while the screen stood
+still, the size of the one before it and a trifle (`SCREEN_TRIFLE`,
+`_sharpened`), ends the settling, `SCREEN_SETTLE` still the longest. Each
+capture is compared with the last byte for byte (`_changed`: numpy where
+it is, else CRC-32). A screen unchanged for `SCREEN_STILL` seconds with no
+input is looked at `SCREEN_STILL_RATE` times a second; the engine's
+`on_input` brings the full rate back at once.
+
+**Large pictures on a computer (22.0).** A call's decoder hands a picture
+drawn at three quarters of its size or more to its tile as the decoder's
+own rows (`rows_drawable`, `i420_rows`), and the graphics chip colours
+them as a phone's does (`YuvPicture`), where the chip has first drawn a
+known picture right (`YuvPicture.prove`, once a run) and does not draw in
+software (`CHIPS_IN_SOFTWARE`); else RGB as before. *Picture size* offers
+a screen's own size up to 2160 lines on a computer (`REMOTE_NATIVE`; the
+limit word's `"hn"`, which only 22.0 reads).
+
+**A session's account (22.0).** Each side of a remote session keeps a
+`SessionAccount`, read once a second from plain numbers
+(`CallEngine.account`, `_account_tick`): lines in the session's log (the
+first picture, the way or the ceiling changing, no picture after
+`REMOTE_NO_PICTURE`, how it went), *Keys › Connection* and *Copy details*
+on the side controlling, and the summary kept with the computer's last
+sessions. The computer's state word says how its screen is sent
+(`"pic"`).
+
+**A curtain (22.0, Windows).** With *Curtain while used from afar* on,
+`RemoteCurtain` (a thread of its own) covers every screen with a window
+Windows keeps out of copies of the screen (`WDA_EXCLUDEFROMCAPTURE`) and
+that lets clicks through, and holds the computer's own keyboard and mouse
+with low-level hooks that pass only what a program put in. It goes down
+with control, with the call, when the session stops renewing it, with the
+process, and at once when Windows' own screen comes in front
+(Ctrl+Alt+Del, the lock screen): whoever is at the computer gets it back.
+The helper types a locked screen's password with Caps Lock allowed for
+(`_DeskInput.caps_lock`).
+
 **20.0.** *A call that hears nothing* is kept `CALL_DROP_SECONDS` (two
 minutes): while quiet the engine registers with the relay every
 `REG_QUIET` and asks the app for a new pass every `RENEW_EVERY`
@@ -1033,6 +1130,7 @@ Every suite runs headless (`xvfb-run`) against a given `main.py`:
 | `test_calls.py`, `test_conference.py`, `test_video.py` | 1-to-1 calls between two engines, rooms, video, several calls in one chat |
 | `test_remote.py` | Remote control: the input packets, where a touch lands, the access list, two apps in a remote session and an ordinary call's control; 19.0.1's computer state, keys, programs, restart, two computers, checklist and watcher; X11's injector against Xvfb, Windows' on the Devices workflow |
 | `e2e_remote.py` | 20.0: a remote session with real programs: the away computer is `main.py` or a built executable, the relay a stand-in, the target a window that writes down what it is given. Pointer, buttons, wheel, drag, typing, shortcuts, a crash, a restart from afar |
+| `e2e_link.py`, `netsim.py` | 22.0: remote sessions over poor links: each device behind a home link of its own (`netsim.py`: rate, queue, delay, loss), a stand-in relay that keeps the call limits; pieces sent again and rebuilt, a slow upload's first picture, asks that are never answered |
 | `test_security.py` | Attacks on this client, each expected refused: a relay acting as the server, someone acting as someone else, crossing into another computer or identity, a power cut (19.0.1) |
 | `test_videomsg.py` | Video messages: the MP4 written and read in plain Python, files that are not what they say, the recorder against stand-ins for a phone, the bubble and the sheet; with PyAV, recorded, opened by FFmpeg and played |
 | `test_design.py`, `test_composer.py`, `test_navigation.py`, `test_touch.py`, `test_gestures.py` | Themes, contrast, phrases; the composer; navigation; touch |
@@ -1041,7 +1139,8 @@ Every suite runs headless (`xvfb-run`) against a given `main.py`:
 
 `desktop/capture.py` takes every screen from the same chats, before and
 after a change, and lists layout problems. `desktop/bench.py` times the
-app's own work. `desktop/playthrough.py` (18.2) walks through the app by
+app's own work; `desktop/bench_picture.py` (22.0) what one picture of a
+shared screen costs each side. `desktop/playthrough.py` (18.2) walks through the app by
 the touches a finger makes and times each step from the finger lifting
 to the frame that answers it: the app's "feel", compared between
 versions, and a test of whole flows that CI runs.
@@ -1088,7 +1187,11 @@ the fact.
 | change what a remote session can ask of the computer | `PKT_RCMD`, `parse_rcmd`, `CallEngine.send_rcmd`; `RemoteControlMixin.remote_ask`, `_remote_cmd` (who may ask what), `_remote_here`, `_remote_there`; Windows: `windows_screen_state`, `windows_programs`, `windows_close_program`, `computer_restart`; the sheets `RemoteKeysSheet`, `RemoteCadSheet`, `RemoteProgramsSheet`, `RemoteRestartSheet` |
 | change which computer answers | `device_id`, `device_name`, `remote_computer_seen`, `remote_computers`, `RemoteComputersSheet`; the offer's checks: `remote_offer_for_here`, `remote_offer_once`, `REMOTE_OFFER_SKEW` |
 | change the Before you leave list | `remote_checklist`, `RemoteAccessSheet`; reading Windows: `windows_signs_in_by_itself`, `windows_screen_locks_itself` |
-| change how a shared screen spends bits | `frame_signature`, `SCREEN_SETTLE`, `VIDEO_SCREEN_KEY_EVERY`, `SCREEN_VBV` (`FfmpegVideoCoder.poll`, `FfmpegEncoder._buffer`); `SCREEN_STEPS`, `screen_steps`, `CallEngine._plan_screen`, `_delay_grew`; Data saver: `remote_saver`, `REMOTE_SAVER_KBPS`; the size and rate asked (21.2): `remote_limit_word`, `screen_ask`, `REMOTE_LINES`, `REMOTE_RATES`, `remote_view_rows` |
+| change how a shared screen spends bits | `frame_signature`, `SCREEN_SETTLE`, `SCREEN_TRIFLE`, `SCREEN_STILL` (22.0), `VIDEO_SCREEN_KEY_EVERY`, `SCREEN_VBV` (`FfmpegVideoCoder.poll`, `FfmpegEncoder._buffer`); `SCREEN_STEPS`, `screen_steps`, `CallEngine._plan_screen`, `_delay_grew`; Data saver: `remote_saver`, `REMOTE_SAVER_KBPS`; the size and rate asked (21.2): `remote_limit_word`, `screen_ask`, `REMOTE_LINES`, `REMOTE_RATES`, `remote_view_rows` |
+| change how a lost piece is mended (22.0) | asking: `VideoAssembler.gather`, `asks`, `expire_held`, `VideoReceiver._repair`, `PKT_VNACK`; answering: `KeptPieces`, `CallEngine._asked`, `_send_repairs`; parity: `parity_pieces`, `_rebuild`, `_parity_size`, `PARITY_GROUPS`; the rate: `_share`, `_step_repaired`, `_video_room`, `SCREEN_START`, `REPAIR_*`; a narrow way: `_way_delay`, `_start_again`, `_below`, `RISE_HOLD`, `SCREEN_LEAST`; the stream's end: `VideoAssembler.told` |
+| change what a session says of itself (22.0) | `SessionAccount`, `CallEngine.account`, `RemoteControlMixin._account_*`, `remote_connection_words`, `REMOTE_NO_PICTURE` |
+| change how a computer draws pictures (22.0) | `rows_drawable`, `VIDEO_ROWS_FROM`, `i420_rows`, `YuvPicture.prove`, `CHIPS_IN_SOFTWARE`; sizes offered: `REMOTE_LINES`, `remote_line_choices` |
+| change the curtain (22.0) | `RemoteCurtain`, `CURTAIN_*`, `curtain_drops`, `curtain_desktop_ours`; `RemoteControlMixin._curtain_*` |
 | change the watcher | `guard_loop`, `GUARD_*`, `guard_tell`, `guard_beat`, `_guard_alive`; the app's side: `FextApp.keep_running`, `_guard_beat`, `guard_closed` |
 | change how a settings file is written | `write_durably`, `read_durably` (`save_pref`, `load_prefs`, `IdentityManager._save`) |
 | change a tapped message's menu, or the reply's options | `ConversationScreen.message_actions`, `MessageMenu`, `_place_menu`; `reply_options`, `QuoteSheet`, `ChatPickSheet` |

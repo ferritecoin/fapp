@@ -215,6 +215,17 @@ public class VideoCall {
     /** 19.0: the camera opened for a picture `shortSide` lines on its
      * shorter side at `fps` frames a second, as near as it gives. */
     public VideoCall(Activity activity, int shortSide, int fps) {
+        this(activity, shortSide, fps, false);
+    }
+
+    /** 22.0 (SCAN31): `back`, the back camera first: a code's scanner
+     * (main.py: CodeScanSheet) looks away from whoever holds the phone,
+     * where a call and a video message start on the front one. Nothing
+     * is coded until setPlan, which the scanner never calls: it shows
+     * the camera's picture and reads it (preview). */
+    public VideoCall(Activity activity, int shortSide, int fps,
+                     boolean back) {
+        front = !back;
         wantShort = Math.max(240, Math.min(1080, shortSide));
         wantFps = Math.max(15, Math.min(60, fps));
         context = activity.getApplicationContext();
@@ -1102,6 +1113,9 @@ public class VideoCall {
         private long at = 0;
         private int pictures = 0;
         private String refused = "";
+        /** 22.0: the last picture was refused for want of room (see
+         * full()). */
+        private boolean full = false;
 
         public Decoder(String name) throws Exception {
             String mime = mimeOf(name);
@@ -1161,7 +1175,10 @@ public class VideoCall {
          * while Java runs. The first picture alone waits up to 100 ms:
          * a decoder just started is not ready at once, and that picture
          * is the key frame every one after it needs (Devices run 25, a
-         * slow emulator: it was refused, and none could be decoded). */
+         * slow emulator: it was refused, and none could be decoded).
+         * 22.0: one refused for want of room (full) is handed in again a
+         * few ms later by main.py, which does the waiting between
+         * (AndroidVideoDecoder.ROOM_TRIES). */
         public String decode(String b64, int w, int h, boolean fill) {
             try {
                 byte[] data = Base64.decode(b64, Base64.NO_WRAP);
@@ -1190,15 +1207,20 @@ public class VideoCall {
                 }
             } catch (Exception error) {
                 refused = error.toString();
+                full = false;
                 return "!";
             }
         }
 
         /** A coded picture handed to the decoder; false (and why, in
-         * refused) when it has no room for it. */
+         * refused) when it has no room for it. 22.0: the first picture's
+         * long wait is waited once; handed in again after no room, it
+         * waits 2 ms as the rest do. */
         private boolean feed(byte[] data) {
-            int in = codec.dequeueInputBuffer(at == 0 ? 100000 : 2000);
-            if (in < 0) {
+            long waitUs = at == 0 && !full ? 100000 : 2000;
+            int in = codec.dequeueInputBuffer(waitUs);
+            full = in < 0;
+            if (full) {
                 refused = "no room in the decoder";
                 return false;
             }
@@ -1254,6 +1276,7 @@ public class VideoCall {
                 }
             } catch (Exception error) {
                 refused = error.toString();
+                full = false;
                 return new byte[1];
             }
         }
@@ -1261,6 +1284,15 @@ public class VideoCall {
         /** Why decode last gave "!", for the log and the self-test. */
         public String refused() {
             return refused;
+        }
+
+        /** 22.0: whether decode or planes last refused a picture for
+         * want of room: the decoder's input full, it being still busy
+         * with the pictures before. Room comes a few ms later, so
+         * main.py hands that picture in again (AndroidVideoDecoder); a
+         * damaged one, never. */
+        public boolean full() {
+            return full;
         }
 
         /** Every picture decoded so far, drawn or not: decode gives the

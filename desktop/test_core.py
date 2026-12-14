@@ -1554,6 +1554,25 @@ check("a keystore that refuses is reported without the key (a failed "
 
 
 # =============================================================================
+print("\n22.0: a wait whose heartbeat runs long")
+# SyncWorker._sleep waits in steps of a tenth of a second, a heartbeat
+# before each. A heartbeat that ran past the wait's end (a busy computer)
+# left a negative time to sleep: time.sleep raised, the worker's thread
+# ended, and nothing was received until the app started another.
+slow = M.SyncWorker(app)
+slow._beat = lambda: time.sleep(0.08)
+try:
+    began = time.monotonic()
+    slow._sleep(0.05)
+    waited, why = time.monotonic() - began, ""
+except ValueError as exc:
+    waited, why = None, str(exc)
+check("a heartbeat longer than what is left of the wait ends the wait, "
+      "and does not end the worker", waited is not None and waited < 1.0,
+      why or waited)
+
+
+# =============================================================================
 if __name__ == "__main__":
     passed = sum(1 for _n, c in RESULTS if c)
     print(f"\n  {passed}/{len(RESULTS)} passed")

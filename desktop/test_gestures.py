@@ -378,8 +378,9 @@ app.store.add_in(other, WORDS, datetime.now(timezone.utc).isoformat(), 9001,
                  uuid.uuid4().hex, unread=False)
 app.refresh_chat(other)
 pump(0.5)
-words = next(b for b in screen._bubbles.values()
-             if b.msg.get("body") == WORDS).body
+marked = next(b for b in screen._bubbles.values()
+              if b.msg.get("body") == WORDS)
+words = marked.body
 for module in kivy_postproc_modules.values():   # double taps, as App.run
     EventLoop.add_postproc_module(module)       # has them
 M.SWIPE_MOUSE = False                           # a computer's mouse
@@ -401,8 +402,16 @@ def key(code, scan, mods=(), text=None, hold=False):
 
 at = WORDS.index("quick")
 down(*gap(at))
-pump(0.35)                                      # past the scroller's hold
-move_to(*gap(at + len("quick brown")), steps=10, each=0.02)
+# 22.0: the drag begins as soon as the list has handed the press on to
+# the message (Kivy's scroll_timeout, 0.25 s), which is when the row's
+# hold (0.3 s) starts to count, and its first move already goes further
+# than the 10 dp a hold allows (five moves, not ten). A fixed rest of
+# 0.35 s and a first move within the 10 dp left the drag 0.12 s before
+# the hold, which a slow runner's frames used up: the message was held as
+# well (Devices run 68, Windows; here, once frames took 80 ms longer).
+# Now 0.25 s is left: enough for frames 160 ms longer.
+wait_for(lambda: screen._rows[marked.msg["id"]]._press is not None)
+move_to(*gap(at + len("quick brown")), steps=5, each=0.04)
 up()
 pump(0.3)
 check("a drag across words marks exactly those, and raises no menu",

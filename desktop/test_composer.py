@@ -7,7 +7,8 @@
     on the message field puts the cursor in it, anywhere on the pill (in
     9.1.0 the closed emoji panel lay over it and took every click);
   * no hidden part (emoji panel, reply preview, reaction strip, jump
-    button) takes a touch meant for what lies beneath it;
+    button) takes a touch meant for what lies beneath it; the closed emoji
+    panel's keys are not drawn at all (22.0);
   * nothing written: your initial, the camera and the microphone; writing:
     they fold away and the microphone becomes the send button;
   * a recording from a capture command becomes a WAV voice note with its
@@ -244,10 +245,30 @@ def no_eaters():
 step(no_eaters, 0.2)
 
 
+def keys_drawn():
+    """Are the emoji panel's tabs and keys in what the window draws?"""
+    panel = screen().emoji_panel
+    return [panel.canvas.indexof(part.canvas) >= 0 for part in panel.children]
+
+
+def emoji_not_drawn():
+    check("22.0: the closed emoji panel's tabs and keys are not drawn (Kivy "
+          "draws a widget at opacity 0 all the same, each frame)",
+          keys_drawn() == [False, False], keys_drawn())
+
+
+step(emoji_not_drawn, 0.2)
+
+
 def click_emoji():
     x, y = centre(screen().emoji_button)
-    click(x, y, lambda: check("a click on the emoji key opens the panel",
-                              screen().emoji_panel.is_open))
+
+    def opened():
+        check("a click on the emoji key opens the panel",
+              screen().emoji_panel.is_open)
+        check("...its tabs and keys drawn", keys_drawn() == [True, True],
+              keys_drawn())
+    click(x, y, opened)
 
 
 step(click_emoji, 0.6)
@@ -255,8 +276,13 @@ step(click_emoji, 0.6)
 
 def click_emoji_again():
     x, y = centre(screen().emoji_button)
-    click(x, y, lambda: check("...and another closes it again",
-                              not screen().emoji_panel.is_open))
+
+    def closed():
+        check("...and another closes it again",
+              not screen().emoji_panel.is_open)
+        check("...its tabs and keys no longer drawn",
+              keys_drawn() == [False, False], keys_drawn())
+    click(x, y, closed)
 
 
 step(click_emoji_again, 0.6)

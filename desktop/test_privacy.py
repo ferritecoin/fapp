@@ -12,6 +12,10 @@ real app controllers and their real sync workers.
   * the code two people compare is the same on both phones, and changes
     with either key; a scanned code names its address; marking someone
     verified shows in the chat;
+  * (22.0) a phone scans a code inside the app: the camera's picture with a
+    square to aim at, each third picture's square read, the first code
+    taken where a photo's goes, the camera let go on every way out; Android
+    5, and a camera that cannot open, get the steps and the camera app;
   * links: found in text (punctuation off, brackets kept when the link
     opened them), where they really lead (letters from other alphabets,
     a site's name before an @, bare numbers), and nothing opened without
@@ -303,20 +307,20 @@ Image.new("RGB", (64, 64), (200, 200, 200)).save(plain)
 check("a picture without a code reads as none (and does not fail)",
       M.read_qr_image(plain) is None)
 
-print("\n21.1: scanning a code on a phone, step by step")
+print("\n21.1: scanning a code on a phone, step by step (22.0: Android 5)")
 opened, took = [], []
 real_open, real_take = M.ScanStepsSheet.open, M.android_take_photo
 M.ScanStepsSheet.open = lambda sheet: opened.append(sheet)
 M.android_take_photo = lambda done, failed: took.append(done)
-M.IS_ANDROID = True
+M.IS_ANDROID, M._SDK[:] = True, [21]                 # Android 5.0
 try:
     M.VerifySheet(alice, B)._scan()
 finally:
-    M.IS_ANDROID = False
+    M.IS_ANDROID, M._SDK[:] = False, []
 steps = opened[0] if opened else None
 words = [w.text for w in steps.walk() if isinstance(w, M.InfoLabel) and
          w.text[:1].isdigit()] if steps else []
-check("a phone shows what to do before its camera app opens: where their "
+check("Android 5 shows what to do before its camera app opens: where their "
       "code is, the camera's own tick, and what then, numbered (in words: "
       "the app's typeface has no ✓ or ⋮)",
       steps is not None and not took and len(words) == 5 and
@@ -344,6 +348,355 @@ check("...and clearing it says that too",
       "You cleared bob's verification" in texts(alice.store, B, "event"))
 alice.go_back_to_chats()
 tick(0.3)
+
+# =============================================================================
+print("\n22.0 (SCAN31): a code scanned inside the app, Android 6 and later")
+import types                                                   # noqa: E402
+W, H = 480, 852     # the back camera's 1280 x 720, upright, as asked for
+CODES = []          # the codes these checks draw
+
+
+class Code:
+    """A QR code as the app draws one (qr_texture's ink), and its modules
+    (True: dark), its border left out."""
+
+    def __init__(self, text, module=5):
+        qr = M.qrcode.QRCode(box_size=module, border=2)
+        qr.add_data(text)
+        qr.make(fit=True)
+        self.text = text
+        self.modules = [row[2:-2] for row in qr.get_matrix()[2:-2]]
+        self.image = qr.make_image(fill_color="#1B1915",
+                                   back_color="#FFFFF8").convert("RGB")
+        CODES.append(self)
+
+
+def picture(code=None, top=None):
+    """A camera's picture as VideoCall.preview gives it (RGBA rows, the top
+    one first): a desk, and `code` on it, in the middle or from row
+    `top`."""
+    desk = Image.new("RGB", (W, H), (196, 190, 180))
+    if code is not None:
+        size = code.image.width
+        desk.paste(code.image, ((W - size) // 2,
+                                (H - size) // 2 if top is None else top))
+    return desk.convert("RGBA").tobytes()
+
+
+class ScanCamera:
+    """The scanner's camera (android_scan_camera: a call's, the back one)
+    as the sheet uses it: a new picture each time it is asked (VideoCall
+    makes one fifteen times a second), its error, close."""
+
+    def __init__(self, pictures=(), error=""):
+        self.pictures, self.error = list(pictures), error
+        self.shown, self.boxes, self.closes = 0, [], 0
+
+    def preview(self, box):
+        self.boxes.append(tuple(box))
+        if not self.pictures:
+            return None
+        self.shown += 1
+        return (self.shown, self.pictures.pop(0), W, H, "rgba")
+
+    def close(self):
+        self.closes += 1
+
+
+MADE, LATER, READS = [], [], []   # cameras made; to make; each read
+
+
+def make_camera():
+    camera = LATER.pop(0)
+    if isinstance(camera, Exception):
+        raise camera
+    MADE.append(camera)
+    return camera
+
+
+def stand_in_reader(y, w, h):
+    """QrReader.readLuminance, in Python: the text of a code these checks
+    drew if the luminance `y` holds it whole and upright, dark on light
+    or (as ZXing tries next) light on dark: the box of its dark part cut
+    into the code's modules, each read at its middle. Else None. Each
+    read is kept: the number of the picture read, and its size."""
+    READS.append((MADE[-1].shown if MADE else 0, w, h, len(y)))
+    for light_on_dark in (False, True):
+        dark = [(v < 128) != light_on_dark for v in y]
+        rows = [r for r in range(h) if any(dark[r * w:(r + 1) * w])]
+        cols = [c for c in range(w) if any(dark[c::w])]
+        if not rows or rows[-1] - rows[0] != cols[-1] - cols[0]:
+            continue
+        top, left, side = rows[0], cols[0], cols[-1] - cols[0] + 1
+        for code in CODES:
+            n = len(code.modules)
+            at = [int((i + .5) * side / n) for i in range(n)]
+            if [[dark[(top + r) * w + left + c] for c in at]
+                    for r in at] == code.modules:
+                return code.text
+    return None
+
+
+def on_phone(fn, sdk=30):
+    """fn() as on an Android phone of API level `sdk` (30: Android 11)."""
+    M.IS_ANDROID, M._SDK[:] = True, [sdk]
+    try:
+        return fn()
+    finally:
+        M.IS_ANDROID, M._SDK[:] = False, []
+
+
+def scanner_of(camera):
+    return next((w for w in Window.children if isinstance(
+        w, M.CodeScanSheet) and w.camera is camera), None)
+
+
+def look(scanner, times):
+    """The sheet's Clock, `times` times: a new picture each."""
+    for _ in range(times):
+        scanner._look(0)
+
+
+def closing(sheet):
+    return getattr(sheet, "_leaving", False) or not sheet._is_open
+
+
+steps_opened, took, asked, desktop = [], [], [], []
+HELD, GIVEN = [True], [True]          # the camera's permission
+REAL_SCAN = (M.ScanStepsSheet.open, M.android_take_photo,
+             M.android_scan_camera, M.read_qr_luminance,
+             M.android_has_permission, M.android_request_permissions,
+             M.open_desktop_camera)
+M.ScanStepsSheet.open = lambda sheet: steps_opened.append(sheet)
+M.android_take_photo = lambda done, failed: took.append(done)
+M.android_scan_camera = make_camera
+M.read_qr_luminance = stand_in_reader
+M.android_has_permission = lambda permission: HELD[0]
+M.android_request_permissions = lambda wanted, then: (
+    asked.append(wanted), then(wanted, [GIVEN[0]]))
+M.open_desktop_camera = lambda done, on_choose=None: desktop.append(done)
+
+bob_code = Code(json.dumps(bob.keys.public_bundle(), separators=(",", ":")))
+camera = ScanCamera([picture(), picture(), picture(bob_code, top=0)] +
+                    [picture(bob_code)] * 3)
+LATER.append(camera)
+verify = M.VerifySheet(alice, B)
+on_phone(verify._scan)
+scanner = scanner_of(camera)
+check("from Android 6, Scan their code opens the scanner inside the app, "
+      "on the camera a call uses: neither the steps nor the camera app",
+      scanner is not None and not steps_opened and not took,
+      (scanner, steps_opened, took))
+check("...dark until the camera's first picture comes",
+      scanner is not None and scanner._shown.a == 0)
+look(scanner, 2)
+check("what the camera sees shows from its first picture: the picture's "
+      "middle in a square window, asked for at SCAN_SIDE pixels each way",
+      scanner._shown.a == 1 and
+      tuple(scanner._picture.texture.size) == (W, W) and
+      camera.boxes[0] == (M.SCAN_SIDE, M.SCAN_SIDE) and not READS,
+      (camera.boxes[:1], READS))
+look(scanner, 4)
+check("each third picture is read, the 3rd and the 6th, and only the "
+      "square to aim at, as luminance, a byte a pixel: the code cut by "
+      "the square's edge in the 3rd is not read, nor the whole one in the "
+      "4th and 5th looked at",
+      [r[0] for r in READS] == [3, 6] and
+      all(r[1:] == (360, 360, 360 * 360) for r in READS), READS)
+check("the first code read lets the camera go and closes the sheet",
+      camera.closes == 1 and scanner.camera is None and closing(scanner))
+check("...and goes where a photo's code goes: theirs, so they are verified",
+      alice.store.get_contact(B)["verified"] == 1 and
+      verify.status.text == "It matches: verified." and not took,
+      verify.status.text)
+look(scanner, 3)
+check("...and nothing more is asked of the camera",
+      len(camera.boxes) == 6 and len(READS) == 2)
+alice.set_verified(B, False)
+
+camera = ScanCamera([picture()] * 5)
+LATER.append(camera)
+on_phone(verify._scan)
+scanner = scanner_of(camera)
+look(scanner, 1)
+buttons = [w for w in scanner.walk() if isinstance(w, M.Btn)]
+if buttons:
+    buttons[0].dispatch("on_release")                 # Cancel
+look(scanner, 3)
+check("Cancel closes it, its camera let go at once and nothing more "
+      "asked of it (Back and a tap beside it close it the same way)",
+      len(buttons) == 1 and camera.closes == 1 and
+      len(camera.boxes) == 1 and closing(scanner) and not steps_opened,
+      (camera.closes, camera.boxes))
+
+camera = ScanCamera([picture()] * 5)
+LATER.append(camera)
+on_phone(verify._scan)
+scanner = scanner_of(camera)
+look(scanner, 1)
+alice.on_pause()
+alice.foreground = True
+check("the app leaving the screen closes it, the camera let go: Android "
+      "gives an app out of sight no camera",
+      camera.closes == 1 and closing(scanner))
+
+camera = ScanCamera([picture()] * 5)
+LATER.append(camera)
+on_phone(verify._scan)
+scanner = scanner_of(camera)
+look(scanner, 1)
+alice._call_begins()
+check("...and so does a call beginning (it rings, or is placed or "
+      "joined): the call wants the camera",
+      camera.closes == 1 and closing(scanner))
+
+camera = ScanCamera([picture()] * 5)
+LATER.append(camera)
+on_phone(verify._scan)
+scanner = scanner_of(camera)
+look(scanner, 1)
+camera.error = "the camera failed (4)"
+look(scanner, 1)
+check("a camera that fails lets go, and the steps and the phone's own "
+      "camera app take over",
+      camera.closes == 1 and closing(scanner) and len(steps_opened) == 1)
+buttons = [w for w in steps_opened[-1].walk() if isinstance(w, M.Btn)] \
+    if steps_opened else []
+if buttons:
+    buttons[0].dispatch("on_release")                 # Open the camera
+check("...whose picture is read as before",
+      len(took) == 1 and took[0].__self__.peer == B, took)
+
+M.read_qr_luminance = lambda y, w, h: 1 / 0
+camera = ScanCamera([picture()] * 5)
+LATER.append(camera)
+on_phone(verify._scan)
+scanner = scanner_of(camera)
+look(scanner, 3)
+M.read_qr_luminance = stand_in_reader
+check("a fault in reading ends it as the camera's error does: let go, "
+      "the steps", camera.closes == 1 and closing(scanner) and
+      len(steps_opened) == 2)
+
+LATER.append(RuntimeError("java.lang.SecurityException"))
+on_phone(verify._scan)
+check("a camera that cannot be opened gives the steps at once",
+      len(steps_opened) == 3 and not LATER)
+camera = ScanCamera(error="this phone has no camera")
+LATER.append(camera)
+on_phone(verify._scan)
+look(scanner_of(camera), 1)
+check("...one that says so as it opens, too, let go",
+      camera.closes == 1 and len(steps_opened) == 4)
+camera = ScanCamera()
+LATER.append(camera)
+on_phone(verify._scan)
+scanner = scanner_of(camera)
+look(scanner, 2)
+waiting = camera.closes == 0 and len(steps_opened) == 4
+scanner._since -= M.SCAN_NO_PICTURE
+look(scanner, 1)
+check("...and one that gives no picture in SCAN_NO_PICTURE seconds "
+      "(another app holds it, and Android does not say)",
+      waiting and camera.closes == 1 and len(steps_opened) == 5)
+made = len(MADE)
+on_phone(verify._scan, sdk=21)
+check("Android 5 gets the steps, and no camera is opened (its calls, and "
+      "their camera, are off there)",
+      len(MADE) == made and len(steps_opened) == 6)
+
+HELD[0] = GIVEN[0] = False
+camera = ScanCamera([picture()])
+LATER.append(camera)
+on_phone(verify._scan)
+tick(0.1)
+check("without the camera's permission it is asked for first, as a video "
+      "call asks for it; refused, nothing opens, and it says why",
+      asked == [["android.permission.CAMERA"]] and LATER == [camera] and
+      verify.status.text == "Scanning a code needs the camera permission"
+      and len(steps_opened) == 6, (asked, verify.status.text))
+GIVEN[0] = True
+on_phone(verify._scan)
+tick(0.1)
+scanner = scanner_of(camera)
+check("...given, the scanner opens", len(asked) == 2 and scanner is not None)
+if scanner is not None:
+    scanner.dismiss()
+check("...and closed, lets the camera go", camera.closes == 1)
+HELD[0] = True
+
+verify._scan()                                         # a computer
+check("a computer keeps its own camera sheet (or a picture of the code)",
+      len(desktop) == 1 and len(MADE) == made + 1)
+
+key = Code("fextkey1" + "2" * 138)            # its checksum fails
+modal = M.NewIdentityModal(alice)
+camera = ScanCamera([picture(key)] * 3)
+LATER.append(camera)
+on_phone(modal._scan_key)
+look(scanner_of(camera), 3)
+check("Scan a key's code opens the scanner too, and the code read goes "
+      "where a photo's does: into the key's field, imported from there",
+      modal.key_entry.text == key.text and camera.closes == 1 and
+      modal.status.text.startswith("Cannot read that key") and not took[1:],
+      (modal.key_entry.text[:12], modal.status.text))
+
+jnius = types.ModuleType("jnius")
+jnius.autoclass = lambda name: types.SimpleNamespace(mActivity="activity")
+opened_with, real_java = [], M._video_call_java
+M._video_call_java = lambda: lambda *args: opened_with.append(args)
+sys.modules["jnius"] = jnius
+try:
+    REAL_SCAN[2]()                                     # android_scan_camera
+    M.AndroidVideoCoder()                              # a video message's
+    M.AndroidVideoCoder(M.VIDEO_LADDER[2])             # a call's, at 720p
+finally:
+    del sys.modules["jnius"]
+    M._video_call_java = real_java
+check("the scanner's camera is a call's (VideoCall): the back one, near "
+      "1280 x 720 at 30; a video message's and a call's open as before",
+      opened_with == [("activity", 720, 30, True), ("activity",),
+                      ("activity", 720, 30)], opened_with)
+android = os.path.join(os.path.dirname(os.path.abspath(
+    sys.argv[1] if len(sys.argv) > 1 else "main.py")), "android")
+with open(os.path.join(android, "QrReader.java"), encoding="utf-8") as f:
+    qr_java = f.read()
+with open(os.path.join(android, "VideoCall.java"), encoding="utf-8") as f:
+    video_java = f.read()
+check("in Java, compiled on the Devices run alone: readLuminance beside "
+      "read, ZXing's planar luminance over the whole of what it is "
+      "handed, light on dark tried too; VideoCall's back camera, its "
+      "other ways of opening the front one as before",
+      "public static String readLuminance(byte[] y, int w, int h)" in qr_java
+      and "import com.google.zxing.PlanarYUVLuminanceSource;" in qr_java
+      and "new PlanarYUVLuminanceSource(y, w, h, 0, 0, w, h," in qr_java
+      and "source.invert()" in qr_java and
+      "boolean back) {\n        front = !back;" in video_java and
+      "this(activity, shortSide, fps, false);" in video_java and
+      "this(activity, 720, 30);" in video_java)
+
+Code(M.SELFTEST_CODE)
+said = []
+for reader in (stand_in_reader, lambda y, w, h: None):
+    worker = threading.Thread(target=lambda: M._selftest_scan(
+        lambda *a: said.append(a) or a[1], read=reader))
+    worker.start()                       # it waits; the UI thread reads
+    while worker.is_alive():
+        Clock.tick()
+        time.sleep(0.01)
+check("the self-test hands ZXing's reader a code drawn into a picture the "
+      "scanner's size, its square taken as the scanner takes it, on the UI "
+      "thread: read, light on dark too, and none where there is none (the "
+      "emulators run it)", said and said[0][:2] == ("scan", "PASS") and
+      "version 9" in said[0][2], said[:1])
+check("...and fails, saying what it read, where nothing is",
+      len(said) == 2 and said[1][:2] == ("scan", "FAIL") and
+      ": None; light on dark: None" in said[1][2], said[1:])
+
+(M.ScanStepsSheet.open, M.android_take_photo, M.android_scan_camera,
+ M.read_qr_luminance, M.android_has_permission,
+ M.android_request_permissions, M.open_desktop_camera) = REAL_SCAN
+tick(0.6)                                    # the closed sheets go
 
 # =============================================================================
 print("\nLinks")

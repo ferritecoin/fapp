@@ -604,11 +604,12 @@ finally:
 said = [line.split(" ")[1:3] for line in printed.getvalue().splitlines()
         if line.startswith("FEXT-SELFTEST ")]
 check("on Android 5 every check is skipped, the coders' and the camera's "
-      "too: they are a call's (the Devices run's API 21 failed them); a "
-      "string on an Intent is read back there too (21.1)",
+      "too: they are a call's (the Devices run's API 21 failed them), and "
+      "the scanner's (22.0), which reads a call's camera; a string on an "
+      "Intent is read back there too (21.1)",
       said == [[c, "SKIP"] for c in (
           "call-classes", "call-audio", "codecs-encoders", "codecs-decoders",
-          "camera", "screen", "video-message", "video-draw",
+          "camera", "screen", "video-message", "video-draw", "scan",
           "camera-service", "service-notice", "call-notice", "location",
           "location-service")] + [["string-extra", "PASS"]] +
       [["live-notice", "SKIP"], ["call-lobby", "SKIP"], ["done", "1/1"]],

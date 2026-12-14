@@ -12,6 +12,7 @@ gives FFmpeg's moving test picture for the camera and the screen.
 """
 import importlib.util
 import os
+import random
 import socket
 import sys
 import tempfile
@@ -291,6 +292,575 @@ check("...and the tick the first packet comes in, the plan already sees "
       "the way it came by", seen == ["ws"], seen)
 eng.sock.close()
 
+print("\n22.0 (D): a computer draws a picture near its own size from its "
+      "decoder's rows; a screen's own size (NATIVE32)")
+import logging                                                # noqa: E402
+import math                                                   # noqa: E402
+on_computer = (M.IS_ANDROID, M.IS_MOBILE)
+check("2160 lines is a size a computer may ask a screen at (Their "
+      "screen's own); Auto stays 1440",
+      2160 in M.REMOTE_LINES and 2160 in M.remote_line_choices() and
+      M.remote_lines_auto() == 1440,
+      (M.remote_line_choices(), M.remote_lines_auto()))
+offered, real_sheet = [], M.MenuSheet
+M.MenuSheet = lambda items, title="": types.SimpleNamespace(
+    open=lambda: offered.append([label for _icon, label, _do in items]))
+M.choose_remote_lines(None, lambda: None)
+M.save_pref("remote_lines", 2160)
+M.IS_ANDROID = M.IS_MOBILE = True
+on_phone = (M.remote_line_choices(), M.remote_lines())
+M.choose_remote_lines(None, lambda: None)
+M.IS_ANDROID, M.IS_MOBILE = on_computer
+M.MenuSheet = real_sheet
+check("...offered in Picture size with the most it takes: 19.2 Mbit/s "
+      "(SCREEN_MOST), not the rule's 22.6",
+      M.screen_steps(2160, 30)[0] == 22600 and offered[0][-1] ==
+      "Their screen's own, up to 2160p · up to 19.2 Mbit/s", offered[:1])
+check("...not on a phone, which draws a computer's screen smaller: not "
+      "offered, and Auto where it was chosen",
+      on_phone == ((480, 720, 1080, 1440), 0) and
+      not any("2160" in label for label in offered[1]), (on_phone, offered))
+word = M.remote_limit_word()
+M.save_pref("remote_lines", 1440)
+plain_word = M.remote_limit_word()
+M.save_pref("remote_lines", None)
+asked = types.SimpleNamespace(screen_cap=0, screen_ask=(0, 0))
+M.FextApp._remote_here(None, types.SimpleNamespace(
+    engine=asked, rc_pointer_here=True), "limit", word)
+from_22 = asked.screen_ask
+M.FextApp._remote_here(None, types.SimpleNamespace(
+    engine=asked, rc_pointer_here=True), "limit",
+    {"op": "limit", "kbps": 0, "pt": 1, "h": 1440, "f": 0})
+check("the word asks a computer for 2160 in \"hn\" and says 1440 in \"h\" "
+      "(a Ferritext before 22.0 takes a size it does not know as none: "
+      "1080); a computer reads 2160 from it, and 1440 from an older "
+      "controller's", word["h"] == 1440 and word["hn"] == 2160 and
+      "hn" not in plain_word and from_22 == (2160, 0) and
+      asked.screen_ask == (1440, 0), (word, plain_word, from_22))
+plans = []
+eng = M.CallEngine(os.urandom(16).hex(), os.urandom(8), 0, None, "",
+                   on_event=lambda kind, value: plans.append(value)
+                   if kind == "video_plan" else None)
+eng.path, eng.screen_ask = "direct", (2160, 30)
+eng._plan_screen(0.0, "h264", time.monotonic())
+eng.sock.close()
+check("asked 2160 lines: planned so, at 19.2 Mbit/s",
+      plans[-1:] == [("s", (2160, 30, M.SCREEN_MOST), "h264")], plans[-1:])
+check("...a smaller screen sends its own size's top (screen_top, the plan's "
+      "cap in it): 1440 lines 12.3 Mbit/s at 30 and 18.6 at 60, 1080 lines "
+      "8.0 and 12.1; in HEVC two thirds",
+      [M.screen_top(n, f) for n in (1440, 1080) for f in (30, 60)] ==
+      [12300, 18600, 8000, 12100] and M.screen_top(2160, 30, "hevc") ==
+      15066 and M.screen_top(1440, 30, "hevc") == 8200,
+      [M.screen_top(n, f) for n in (2160, 1440, 1080) for f in (30, 60)])
+check("a computer's graphics chip starts unknown: its pictures RGB, as "
+      "21.2.2, until it has proved itself", M.YuvPicture.usable is None,
+      M.YuvPicture.usable)
+SOFTWARE = ("llvmpipe (LLVM 20.1.2, 256 bits)", "softpipe",
+            "Google SwiftShader", "zink Vulkan 1.3(llvmpipe (LLVM 15.0.7))",
+            "ANGLE (Microsoft, Microsoft Basic Render Driver Direct3D11 "
+            "vs_5_0 ps_5_0, D3D11)", "D3D12 (Microsoft Basic Render Driver)",
+            "GDI Generic", "Apple Software Renderer")
+check("...one drawn in software is refused by its name (in a virtual "
+      "machine, a remote desktop: there rows cost 2.2 to 2.7 times RGB)",
+      all(M.rows_refused(name).startswith("drawn in software")
+          for name in SOFTWARE), [M.rows_refused(name) for name in SOFTWARE])
+
+
+def screen_coded(width, height):
+    """A width × height screen asked for 2160 lines at its plan's top (30 a
+    second): the size and ceiling its coder is made with."""
+    coder = M.FfmpegVideoCoder(M.VideoSource(
+        "screen", "Test picture", "lavfi",
+        f"testsrc2=size={width}x{height}:rate=30", ({},)))
+    coder.set_plan([(0, 2160, 30, M.screen_top(2160, 30))], "h264")
+    coded = []
+    for _ in range(20):
+        coded += coder.poll(1.0)
+        if coded:
+            break
+    made = coder._coders.get(0)
+    coder.close()
+    return made and (made[0].size, made[0].kbps)
+
+
+def apart(pixels, rgb, w, h):
+    """(PSNR in dB, the largest difference) of a picture drawn and read back
+    (RGBA, its lowest row first) against RGB rows (the top row first)."""
+    total = most = 0
+    for r in range(h):
+        drawn = pixels[(h - 1 - r) * w * 4:(h - r) * w * 4]
+        row = rgb[r * w * 3:(r + 1) * w * 3]
+        for c in range(w):
+            for k in range(3):
+                d = drawn[c * 4 + k] - row[c * 3 + k]
+                total += d * d
+                most = max(most, abs(d))
+    mse = total / (w * h * 3)
+    return (10 * math.log10(255 ** 2 / mse) if mse else math.inf), most
+
+
+#: A picture whose every sample says where it is (Y, U, V by column and row).
+SAMPLES = (lambda x, y: x + 3 * y, lambda x, y: 40 + x + 5 * y,
+           lambda x, y: 90 + 2 * x + y)
+
+
+def known_frame(av, w, h):
+    """SAMPLES as an FFmpeg picture, each row padded as FFmpeg pads it."""
+    frame = av.VideoFrame(w, h, "yuv420p")
+    for plane, (cw, ch), at in zip(frame.planes, ((w, h), (w // 2, h // 2),
+                                                  (w // 2, h // 2)), SAMPLES):
+        data = bytearray(plane.buffer_size)
+        for y in range(ch):
+            data[y * plane.line_size:y * plane.line_size + cw] = bytes(
+                at(x, y) % 256 for x in range(cw))
+        plane.update(bytes(data))
+    return frame
+
+
+def known_rows(w, h):
+    """SAMPLES as YuvPicture draws them, built here a byte at a time: every
+    row of Y, then for each two rows one row of U beside one of V."""
+    y, u, v = SAMPLES
+    return bytes(y(x, r) % 256 for r in range(h) for x in range(w)) + \
+        b"".join(bytes(u(x, r) % 256 for x in range(w // 2)) +
+                 bytes(v(x, r) % 256 for x in range(w // 2))
+                 for r in range(h // 2))
+
+
+class Said(logging.Handler):
+    """What the app's log said, line by line."""
+
+    def __init__(self):
+        super().__init__()
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+
+class Handing:
+    """A VideoReceiver's newest picture, as a computer's decoder hands it."""
+    got = None
+
+    def latest(self, _who, _track):
+        return self.got
+
+    def show(self, *_a):
+        pass
+
+    def stop(self):
+        pass
+
+
+class Shown:
+    """A tile: its size, and how often it was drawn afresh."""
+
+    def __init__(self, size):
+        self.size, self.refreshed, self.canvas = size, 0, self
+
+    def refresh(self):
+        self.refreshed += 1
+
+    def ask_update(self):
+        pass
+
+
+def computer_rows(av):
+    """What needs PyAV: a computer's rows (their bytes, when they are handed
+    on, their colours, a tile showing them), what reads RGB, and screens
+    coded at their own size."""
+    from fractions import Fraction
+    padded, whole = known_frame(av, 90, 50), known_frame(av, 128, 8)
+    check("a decoded picture's own rows as YuvPicture draws them, byte for "
+          "byte: Y, then U beside V, without FFmpeg's padding (rows of 90 "
+          "in 96, and of 128 unpadded)",
+          [p.line_size for p in padded.planes] != [90, 45, 45] and
+          M.i420_rows(padded) == known_rows(90, 50) and
+          M.i420_rows(whole) == known_rows(128, 8))
+    lossless = av.CodecContext.create("libx264", "w")
+    lossless.width, lossless.height, lossless.pix_fmt = 90, 50, "yuv420p"
+    lossless.time_base = Fraction(1, 30)
+    lossless.options = {"qp": "0", "preset": "ultrafast",
+                        "tune": "zerolatency"}
+    padded.pts = 0
+    stream = [bytes(p) for p in lossless.encode(padded)] + \
+        [bytes(p) for p in lossless.encode(None)]
+
+    def handed(box, rows=True):
+        dec, got = M.FfmpegDecoder("h264", rows=rows), None
+        for data in stream:
+            got = dec.decode(data, box, False) or got
+        return got
+    unknown = handed((90, 50))
+    check("...a chip not yet proved: a call's decoder hands a picture its "
+          "tile shows whole as RGB, as 21.2.2", unknown[1:] == (88, 50, "rgb"),
+          unknown[1:])
+    said, asked, real_refused = Said(), [], M.rows_refused
+    M.log.addHandler(said)
+    M.rows_refused = lambda chip: asked.append(chip) or real_refused(chip)
+    for _ in range(2):                 # two calls' pictures set up
+        M.CallVideo("me", {}, on_key=lambda *a: None,
+                    on_failed=lambda *a: None).close()
+    M.rows_refused = real_refused
+    M.log.removeHandler(said)
+    chip = M.glGetString(M.GL_RENDERER).decode("utf-8", "replace")
+    soft = any(word in chip.lower() for word in M.CHIPS_IN_SOFTWARE)
+    verdicts = [line for line in said.lines
+                if line.startswith("video: pictures")]
+    check(f"this computer's chip ({chip}) is proved once a run, as a call's "
+          f"pictures are first set up, the verdict said once: "
+          f"{'refused, drawn in software' if soft else 'rows'}",
+          asked == [chip] and len(verdicts) == 1 and
+          M.YuvPicture.usable is (not soft) and
+          (not soft or "drawn in software" in verdicts[0]),
+          (asked, verdicts, M.YuvPicture.usable))
+    real_shader, real_init = M.YUV_SHADER, M.YuvPicture.__init__
+    M.YUV_SHADER = real_shader.replace("1.596 * v", "1.2 * v")   # red weak
+    wrong = M.rows_refused("Intel(R) UHD Graphics 620")
+    M.YUV_SHADER = real_shader
+
+    def no_shader(self, *_a):
+        raise RuntimeError("the picture's shader did not compile")
+    M.YuvPicture.__init__ = no_shader
+    raised = M.rows_refused("Intel(R) UHD Graphics 620")
+    M.YuvPicture.__init__ = real_init
+    card = M.rows_refused("NVIDIA GeForce RTX 3060/PCIe/SSE2")
+    check("a chip that colours the proof's rows otherwise than FFmpeg's RGB "
+          "is refused, as one that cannot draw them at all or reads nothing "
+          "back; one that draws its blocks (black, white, grey, colours) as "
+          "FFmpeg does proves itself (this chip, under a card's name)",
+          wrong.startswith("coloured wrongly") and
+          raised.startswith("not drawn from rows") and
+          M.proof_apart(b"", b"", 64, 32).startswith("0 bytes") and
+          card == "", (wrong, raised, card))
+    M.YuvPicture.usable = True      # 22.0: as for a chip that proved itself
+    own = handed((90, 50))
+    check("...and so through a call's decoder on a computer (coded without "
+          "loss): (rows, 90, 50, \"i420\")", own is not None and
+          own[1:] == (90, 50, "i420") and own[0] == known_rows(90, 50),
+          own and own[1:])
+
+    # A test picture of FFmpeg's (colours, words), coded as a call codes it.
+    with av.open("testsrc2=size=320x180:rate=30", format="lavfi") as test:
+        picture = next(test.decode(video=0))
+    coder = M.FfmpegEncoder("h264", 320, 180, 30, 2000, screen=True)
+    stream[:] = [data for data, _key in coder.encode(picture, True)]
+    coder.close()
+    sizes = {share: handed((320 * share, 180 * share))[1:]
+             for share in (2.0, 1.0, 0.75, 0.74)}
+    check("rows where its tile shows it at 3/4 of its size or more (larger "
+          "too: the chip scales it); RGB FFmpeg scaled, below",
+          sizes == {2.0: (320, 180, "i420"), 1.0: (320, 180, "i420"),
+                    0.75: (320, 180, "i420"), 0.74: (236, 132, "rgb")},
+          sizes)
+    M.YuvPicture.usable = False
+    refused = handed((320, 180))
+    M.YuvPicture.usable = True
+    check("...RGB where the chip refused the shader, as before; and from a "
+          "video message's decoder (not a call's)",
+          refused[1:] == (320, 180, "rgb") and
+          handed((320, 180), rows=False)[1:] == (320, 180, "rgb"),
+          (refused[1:], handed((320, 180), rows=False)[1:]))
+    tagged = []
+    for change in ({"colorspace": 1}, {"color_range": 2}):
+        frame = known_frame(av, 90, 50)
+        for name, value in change.items():
+            setattr(frame, name, value)
+        tagged.append(M.rows_drawable(frame, 90))
+    others = [M.rows_drawable(av.VideoFrame(w, h, fmt), w)
+              for w, h, fmt in ((91, 51, "yuv420p"), (90, 50, "yuvj420p"),
+                                (90, 50, "yuv420p10le"))]
+    check("...and for a picture the chip would colour otherwise than "
+          "FFmpeg (said to be BT.709, or full range; 4:2:0 at full range, "
+          "10 bits) or of an odd size",
+          M.rows_drawable(known_frame(av, 90, 50), 90) and
+          tagged == [False, False] and others == [False] * 3,
+          (tagged, others))
+    check("a call's receiver on a computer decodes with the call's decoder",
+          M.VideoReceiver(on_key=lambda *a: None)._decoder is
+          M.ffmpeg_call_decoder)
+    rows, rgb = handed((320, 180)), handed((320, 180), rows=False)
+    yuv = M.YuvPicture(320, 180)
+    yuv.draw(rows[0])
+    db, most = apart(yuv.texture.pixels, rgb[0], 320, 180)
+    check(f"the chip colours the rows as FFmpeg made RGB of them: "
+          f"{db:.1f} dB between the two (40 or more), at most {most} apart",
+          db >= 40 and most <= 8, (db, most))
+    check("whatever reads a picture's colours (a call's recording) still "
+          "gets RGB: the rows made RGB by FFmpeg, byte for byte as a tile "
+          "had it",
+          M.picture_rgb(rows, (320, 180)) == rgb[:3])
+    recorded = M.picture_rgb((bytes(1920 * 1080 * 3 // 2), 1920, 1080,
+                              "i420"), M.CallRecorder.SIZE)
+    check("...no larger than the recording; RGB as it came, RGBA none, as "
+          "before", recorded[1:] == (1280, 720) and
+          len(recorded[0]) == 1280 * 720 * 3 and
+          M.picture_rgb((b"x" * 12, 2, 2, "rgb"), (8, 8)) == (
+              b"x" * 12, 2, 2) and
+          M.picture_rgb((bytes(16), 2, 2, "rgba"), (8, 8)) is None,
+          recorded[1:])
+    textures, shown = {}, []
+    layer = M.CallVideo("me", textures, on_key=lambda *a: None,
+                        on_failed=lambda *a: None)
+    layer.receiver.stop()
+    layer.receiver = Handing()
+    tile = Shown((320, 180))
+    layer.view = {("ann", "s"): tile}
+    smaller = handed((160, 90), rows=False)
+    for n, got in enumerate((rows, smaller, rows), 1):
+        layer.receiver.got = (n,) + tuple(got)
+        layer.tick()
+        shown.append(textures.get(("ann", "s")))
+    held = layer._yuv.get(("ann", "s"))
+    layer.close()
+    check("a computer's tile shows its rows as a phone's (YuvPicture); made "
+          "smaller, RGB again and the rows' picture let go; larger, rows in "
+          "a picture made anew",
+          tuple(shown[0].size) == (320, 180) and
+          tuple(shown[1].size) == (160, 90) and
+          shown[1].colorfmt == "rgb" and shown[2] is not shown[1] and
+          shown[2] is not shown[0] and
+          held is not None and held.texture is shown[2] and
+          tile.refreshed == 3, (shown, tile.refreshed))
+    big, own_size = screen_coded(3840, 2160), screen_coded(2560, 1440)
+    check("NATIVE32: asked 2160 lines, a 3840x2160 screen is coded at its "
+          "own size, at 19.2 Mbit/s", big == ((3840, 2160), M.SCREEN_MOST),
+          big)
+    check("...a 2560x1440 screen at its own, with its own 12.3 Mbit/s (not "
+          "the 10.4 of 2160's ceiling in proportion)",
+          own_size == ((2560, 1440), 12300), own_size)
+    M.YuvPicture.usable = None          # as a computer's starts
+
+
+if M._pyav() is None:
+    print("  (no PyAV here: a computer's rows, and its screen coded at its "
+          "own size, are checked where it is)")
+else:
+    computer_rows(M._pyav())
+
+print("\n22.0 (E): a still screen costs little")
+
+
+def still_screen_checks():
+    """22.0 (E), on its own: a screen settled only till x264 has nothing
+    left to sharpen; each capture compared with the last, every byte; a
+    screen long still looked at SCREEN_STILL_RATE times a second, input
+    waking it at once; the engine's hook for that input."""
+
+    class Plane(bytes):
+        """A capture's plane as PyAV holds it: its bytes, buffer_size."""
+        @property
+        def buffer_size(self):
+            return len(self)
+
+    class Picture:
+        """A 2560x1440 capture (its planes small: only compared here),
+        one byte of it changed at `at`."""
+        width, height = 2560, 1440
+
+        def __init__(self, at=None):
+            data = bytearray(range(256)) * 64
+            if at is not None:
+                data[at] ^= 1
+            self.planes = (Plane(bytes(data)),)
+
+    class Ticking:
+        """A screen as FFmpeg's grab reads it: a fresh capture each 1/30 s
+        (`reads`: those poll took), showing `picture`."""
+        error, gave = "", None
+
+        def __init__(self, picture):
+            self.picture, self.reads = picture, 0
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def next_frame(self, after, _timeout):
+            serial = int(time.monotonic() * 30)
+            if serial <= after:
+                time.sleep(max(0.0, (after + 1) / 30 - time.monotonic()))
+                serial = after + 1
+            self.reads += 1
+            return serial, self.picture
+
+    class Desk(M.DeskCapture, Ticking):
+        """The service's helper (never started here): read as Ticking."""
+
+        def __init__(self, picture):
+            M.DeskCapture.__init__(self, M.VideoSource(
+                "screen", "helper", M.DESK_SOURCE, "", ()))
+            Ticking.__init__(self, picture)
+
+        start, next_frame = Ticking.start, Ticking.next_frame
+
+    script = {"sizes": [0]}
+
+    class X264:
+        """x264 as poll sees it: each picture's bytes from the script (the
+        last again and again once it runs out)."""
+        name, codec, cost, preset = "libx264", "h264", 0.0, 0
+
+        def __init__(self, codec, width, height, fps, kbps, screen=False,
+                     preset=0):
+            self.size, self.fps, self.kbps = (width, height), fps, kbps
+
+        def set_kbps(self, kbps):
+            self.kbps = kbps
+
+        def close(self):
+            pass
+
+        def encode(self, _frame, key):
+            sizes = script["sizes"]
+            return [(bytes(sizes.pop(0) if len(sizes) > 1 else sizes[0]),
+                     key)]
+
+    def screen_coder(capture):
+        made = M.capture_for
+        M.capture_for = lambda _source: capture
+        try:
+            coder = M.FfmpegVideoCoder(M.VideoSource(
+                "screen", "test", "x11grab", ":0", ({"framerate": "30"},)))
+        finally:
+            M.capture_for = made
+        coder.set_plan([(0, 1440, 30, 12300)], "h264")
+        return coder
+
+    def polled(coder, seconds):
+        out, until = [], time.monotonic() + seconds
+        while time.monotonic() < until:
+            out += [len(p[3]) for p in coder.poll(0.2)]
+        return out
+
+    kept = M.FfmpegEncoder, M.SCREEN_STILL
+    M.FfmpegEncoder = X264
+    try:
+        # x264's own pictures of a still 1,440-line screen are 70 to 500
+        # bytes (SCREEN_TRIFLE: 200 bytes and 0.06 a macroblock, 1,064).
+        screen = Ticking(Picture())
+        coder = screen_coder(screen)
+        script["sizes"] = [90000, 900, 700, 650, 300, 300]
+        first = polled(coder, 0.6)
+        script["sizes"] = [5000, 800, 640, 290, 290]
+        screen.picture = Picture(at=7)
+        changed = polled(coder, 0.6)
+        check("a screen that stops changing is coded till x264 has nothing "
+              "left to sharpen (a picture the size of the one before, a "
+              "trifle), then not at all; at its next change the same",
+              first == [90000, 900, 700, 650, 300, 300] and
+              changed == [5000, 800, 640, 290, 290], (first, changed))
+        script["sizes"] = [6000, 2000, 2000, 2000]
+        screen.picture = Picture(at=9)
+        large = polled(coder, 0.4)
+        script["sizes"] = [50000]
+        screen.picture = Picture(at=11)
+        filler = polled(coder, M.SCREEN_SETTLE + 0.3)
+        check("...pictures the same size but no trifle (2,000 bytes) go on; "
+              "a chip's coder, its pictures all the same with its filler, "
+              "codes the whole SCREEN_SETTLE as before",
+              len(large) >= 6 and 15 <= len(filler) <= 45,
+              (len(large), len(filler)))
+        coder.close()
+
+        coder = screen_coder(Ticking(Picture()))
+        seen = [coder._changed(Picture()), coder._changed(Picture()),
+                coder._changed(Picture(at=0)),
+                coder._changed(Picture(at=256 * 64 - 1)),
+                coder._changed(Picture(at=256 * 64 - 1))]
+        words = M.capture_words
+        M.capture_words = lambda _frame: None
+        try:
+            coder._last = None
+            crc = [coder._changed(Picture()), coder._changed(Picture()),
+                   coder._changed(Picture(at=5000))]
+        finally:
+            M.capture_words = words
+        check("each capture is compared with the last one looked at, every "
+              "byte (numpy where it is: 1.3 ms for 1,440 lines; else their "
+              "CRC-32s): the same is no change, one byte first or last is",
+              seen == [True, False, True, True, False] and
+              crc == [True, False, True], (seen, crc))
+        coder.close()
+
+        M.SCREEN_STILL = 0.6
+        screen = Ticking(Picture())
+        coder = screen_coder(screen)
+        script["sizes"] = [300]
+        polled(coder, M.SCREEN_STILL + 0.3)
+        reads = screen.reads
+        polled(coder, 1.0)
+        slow = screen.reads - reads
+        check(f"a screen still for SCREEN_STILL ({M.SCREEN_STILL:g} s here) "
+              f"with no input is looked at {M.SCREEN_STILL_RATE} times a "
+              "second, not 30", M.SCREEN_STILL_RATE - 2 <= slow <=
+              M.SCREEN_STILL_RATE + 1, slow)
+        timer = threading.Timer(0.01, coder.input_came)
+        timer.start()
+        waited = time.monotonic()
+        coder.poll(0.2)                 # its look due 0.1 s after the last
+        waited = time.monotonic() - waited
+        reads = screen.reads
+        polled(coder, 0.5)
+        fast = screen.reads - reads
+        check("...input from the side controlling it cuts the wait short "
+              "(the next look at once) and brings the full rate back",
+              waited < 0.08 and fast >= 12, (round(waited, 3), fast))
+        polled(coder, M.SCREEN_STILL + 0.2)
+        late = []
+        for at in (0.0, 0.03, 0.07):      # after the last look
+            script["sizes"] = [4000, 300]
+            time.sleep(at)
+            screen.picture = Picture(at=len(late) + 20)
+            began = time.monotonic()
+            while not [p for p in coder.poll(0.2) if len(p[3]) == 4000]:
+                pass
+            late.append(time.monotonic() - began)
+            polled(coder, M.SCREEN_STILL + 0.2)
+        check("...and a change that no input caused is coded by the next "
+              f"look: {max(late) * 1000:.0f} ms at the most (one look's "
+              f"{1000 / M.SCREEN_STILL_RATE:.0f}, and a capture's)",
+              max(late) <= 1 / M.SCREEN_STILL_RATE + 1 / 30 + 0.07,
+              [round(t, 3) for t in late])
+        coder.close()
+
+        desk = Desk(Picture())
+        coder = screen_coder(desk)
+        polled(coder, M.SCREEN_STILL + 0.3)
+        was_still = desk.still
+        coder.input_came()
+        coder.poll(0.2)
+        check("...the service's helper reads it SCREEN_STILL_RATE times a "
+              "second meanwhile, and its rate again at once on input",
+              was_still and not desk.still and desk._sooner.is_set(),
+              (was_still, desk.still))
+        coder.close()
+    finally:
+        M.FfmpegEncoder, M.SCREEN_STILL = kept
+
+    eng = M.CallEngine(os.urandom(16).hex(), os.urandom(8), 1, None, "",
+                       on_event=lambda *_a: None)
+    eng.lets = True
+    eng.input_in = M.InputIn(M.RemoteInjector())
+    woke = []
+    eng.on_input = lambda: woke.append(1)
+    packet = M.pack_input([(1, M.INPUT_MOVE, (5, 6))], 0, 0)
+    eng._take_input(packet)
+    eng._take_input(packet)                   # sent again: nothing new
+    eng._take_input(M.pack_input([(2, M.INPUT_MOVE, (7, 8))], 0, 0))
+    check("the engine calls on_input once their input was done here (its "
+          "coder looks at the screen at once), not for a packet with "
+          "nothing new", len(woke) == 2 and
+          len(eng.input_in.injector.done) == 2, (woke,
+                                                 eng.input_in.injector.done))
+    eng.sock.close()
+
+
+still_screen_checks()
+
 print("\n21.2.2: a large picture's pieces paced, a call's socket widened")
 
 
@@ -404,12 +974,13 @@ PICTURE = "4:2:" + M.b64e(bytes(32))        # 4 × 2 RGBA, as Java gives it
 class StandInDecoder:
     """VideoCall.Decoder's decode, in Python: `room` pictures in at once,
     each done `cost` seconds after the one before it, handed out on a
-    later call; "!" when there is no room."""
+    later call; "!" when there is no room (and full() says so, 22.0).
+    `offered`: every picture handed in, taken or not."""
 
     def __init__(self, room=2, cost=0.01):
         self.room, self.cost = room, cost
         self.queue, self.ready, self.done_at, self.handed = [], [], 0.0, []
-        self.made = 0
+        self.made, self.offered, self.no_room = 0, 0, False
 
     def pictures(self):
         return self.made
@@ -417,6 +988,9 @@ class StandInDecoder:
     @staticmethod
     def refused():
         return "no room in the decoder"
+
+    def full(self):
+        return self.no_room
 
     def decode(self, b64, w, h, fill):
         now = time.monotonic()
@@ -426,7 +1000,9 @@ class StandInDecoder:
             self.made += 1
             self.done_at += self.cost
         if b64:
-            if len(self.queue) >= self.room:
+            self.offered += 1
+            self.no_room = len(self.queue) >= self.room
+            if self.no_room:
                 return "!"
             if not self.queue:
                 self.done_at = now + self.cost
@@ -463,23 +1039,62 @@ def phone_decoder(java, rows=False):
     return dec
 
 
+TRIES, WAIT = M.AndroidVideoDecoder.ROOM_TRIES, M.AndroidVideoDecoder.ROOM_WAIT
 java = StandInDecoder()
 dec = phone_decoder(java)
 first = dec.decode(b"key", (4, 2), False)
 java.queue = ["a", "b"]                            # the decoder busy
 java.done_at = time.monotonic() + 60
+began = time.monotonic()
 try:
     dec.decode(b"next", (4, 2), False)
     refused = False
 except ValueError:
     refused = True
-check("a picture the phone's decoder has no room for is refused as a "
-      "damaged one is, so the call waits for a key frame",
-      first is None and refused and java.handed == [M.b64e(b"key")])
+waited = time.monotonic() - began
+check("a picture the phone's decoder has no room for is handed in again, "
+      "a few ms apart (22.0); with still no room after the last try it is "
+      "refused as a damaged one is, so the call waits for a key frame",
+      first is None and refused and java.handed == [M.b64e(b"key")] and
+      java.offered == 1 + TRIES + 1 and TRIES * WAIT <= waited < 1.0,
+      (java.offered, waited))
 java.queue, java.ready = [], [PICTURE]
 check("...and nothing handed in gives what came out late",
       dec.decode(b"", (4, 2), False) == (bytes(32), 4, 2, "rgba") and
       java.handed == [M.b64e(b"key")])
+java = StandInDecoder(room=1, cost=0.025)
+dec = phone_decoder(java)
+dec.decode(b"one", (4, 2), False)                  # in; done 25 ms on
+got = dec.decode(b"two", (4, 2), False)            # no room until then
+check("22.0: one the decoder has no room for while it is still busy with "
+      "the one before goes in a few ms later, and the picture it made "
+      "meanwhile comes back",
+      java.handed == [M.b64e(b"one"), M.b64e(b"two")] and
+      got == (bytes(32), 4, 2, "rgba") and 2 < java.offered < 2 + TRIES,
+      (java.handed, got, java.offered))
+
+
+class DamagedDecoder(StandInDecoder):
+    """A decoder that refuses every picture as damaged: room is not why."""
+
+    @staticmethod
+    def refused():
+        return "java.lang.IllegalStateException"
+
+    def decode(self, b64, w, h, fill):
+        self.offered += bool(b64)
+        return "!" if b64 else ""
+
+
+java = DamagedDecoder()
+try:
+    phone_decoder(java).decode(b"bad", (4, 2), False)
+    why = ""
+except ValueError as exc:
+    why = str(exc)
+check("...a damaged one is refused at once, and never handed in again",
+      java.offered == 1 and why == "java.lang.IllegalStateException",
+      (java.offered, why))
 
 said = []
 verdict = M._selftest_camera(lambda *a: said.append(a) or a[1],
@@ -497,6 +1112,28 @@ verdict = M._selftest_camera(lambda *a: said.append(a) or a[1],
 check("...at a call's pace every picture comes back, the last ones waited "
       "for", verdict == "PASS" and said[-1][2] ==
       "24 coded, 24 decoded, 0 refused", said)
+said.clear()
+verdict = M._selftest_camera(lambda *a: said.append(a) or a[1],
+                             StandInCoder(),
+                             phone_decoder(StandInDecoder(cost=0.06)),
+                             pace=1 / 24)
+check("22.0: a decoder slower than the pictures come (Android 16's "
+      "emulator, Devices run 68: \"no room in the decoder\", 7 of 26 "
+      "decoded) is waited for, and every picture comes back",
+      verdict == "PASS" and said[-1][2] == "24 coded, 24 decoded, 0 refused",
+      said)
+said.clear()
+M.AndroidVideoDecoder.ROOM_TRIES = 0                  # as before 22.0
+try:
+    verdict = M._selftest_camera(lambda *a: said.append(a) or a[1],
+                                 StandInCoder(),
+                                 phone_decoder(StandInDecoder(cost=0.06)),
+                                 pace=1 / 24)
+finally:
+    M.AndroidVideoDecoder.ROOM_TRIES = TRIES
+check("...where a picture given up at once failed it, as on that run",
+      verdict == "FAIL" and "1 refused (no room in the decoder)" in
+      said[-1][2], said)
 
 
 class PairsDecoder(StandInDecoder):
@@ -528,6 +1165,8 @@ check("a decoder that makes two pictures between asks lost none: the "
 print("\nA phone's pictures as the decoder's own rows (18.2)")
 import re                                                     # noqa: E402
 from pathlib import Path                                      # noqa: E402
+M.YuvPicture.usable = True        # a phone's, as it starts (22.0: not a
+#                                   computer's, which starts unknown)
 W, H = 64, 48
 RED, BLUE = (81, 90, 240), (41, 240, 110)           # Y, U, V (BT.601)
 
@@ -551,7 +1190,7 @@ class RowsDecoder:
 
     def planes(self, data, draw, most):
         self.calls.append((data, draw, most))
-        if self.busy:
+        if self.busy and data:              # no room for a picture handed in
             return bytes(1)
         return i420(RED, BLUE) if draw else b""
 
@@ -559,8 +1198,24 @@ class RowsDecoder:
     def refused():
         return "no room in the decoder"
 
+    def full(self):
+        return self.busy
+
     def decode(self, *_a):
         raise AssertionError("the text path, though rows can be drawn")
+
+
+class SoonFreeRows(RowsDecoder):
+    """22.0: no room for a picture's first two tries, then room."""
+
+    def __init__(self):
+        super().__init__()
+        self.left = 2
+
+    def planes(self, data, draw, most):
+        self.busy = bool(data) and self.left > 0
+        self.left -= self.busy
+        return super().planes(data, draw, most)
 
 
 java = RowsDecoder()
@@ -580,8 +1235,16 @@ try:
     refused = ""
 except ValueError as exc:
     refused = str(exc)
-check("...and one refused is refused as before, saying why",
-      refused == "no room in the decoder", refused)
+check("...and one it still has no room for after its last try (22.0) is "
+      "refused as before, saying why",
+      refused == "no room in the decoder" and
+      [c[0] for c in java.calls].count(b"next") == 1 + TRIES, refused)
+java = SoonFreeRows()
+got = phone_decoder(java, rows=True).decode(b"next", (360, 640), True)
+check("...one it has room for a few ms later goes in, its rows back",
+      got is not None and got[1:] == (W, H, "i420") and
+      [c[0] for c in java.calls].count(b"next") == 3,
+      [c[0] for c in java.calls])
 check("rows that are not the size their header says are no picture",
       M.unpack_planes(i420(RED, BLUE)[:-1]) is None and
       M.unpack_planes(b"") is None and
@@ -1005,8 +1668,13 @@ check("...and a phone's decoder and coder give their pictures up at "
 decoder = java.split("class Decoder")[1]
 check("...and its first picture, the key frame, waits for a decoder just "
       "started (Devices run 25: refused after 2 ms, and no picture after "
-      "it could be decoded)",
-      "codec.dequeueInputBuffer(at == 0 ? 100000 : 2000)" in decoder and
+      "it could be decoded); once (22.0): handed in again after no room, "
+      "2 ms as the rest, Python waiting between",
+      "long waitUs = at == 0 && !full ? 100000 : 2000;" in decoder and
+      "codec.dequeueInputBuffer(waitUs)" in decoder and
+      "full = in < 0;" in decoder and "public boolean full()" in decoder and
+      # at first, and after a fault (both ways): a fault is not no room
+      decoder.count("full = false;") == 3 and
       "public String refused()" in decoder and
       decoder.count("!feed(data)") == 2)     # the text's way and the rows'
 check("...asked only where the decoder says it can, and made again "
@@ -1187,9 +1855,10 @@ settling = polled(M.SCREEN_SETTLE + 0.3)
 unchanged = polled(0.7)
 coder.capture.frame = second
 changed = coder.poll(0.5)
-check("a screen that stops changing is coded on for a second (sharpened), "
-      "then sends nothing; a change is sent at once, without a key frame",
-      len(opened) == 1 and opened[0][2] and 15 <= len(settling) <= 45 and
+check("a screen that stops changing is coded on for a second at the most "
+      "(sharpened; 22.0: till x264 has nothing left to sharpen), then sends "
+      "nothing; a change is sent at once, without a key frame",
+      len(opened) == 1 and opened[0][2] and 2 <= len(settling) <= 45 and
       not any(p[2] for p in settling) and not unchanged and
       len(changed) == 1 and not changed[0][2],
       (len(opened), len(settling), len(unchanged), [p[2] for p in changed]))
@@ -1548,6 +2217,8 @@ engine_b.stop()
 seen_b.stop()
 
 print("\nA 1-to-1 call's pictures, engine to engine")
+M.YuvPicture.usable = True        # 22.0: a chip that proved itself (this
+#                                   machine's, drawn in software, would not)
 call_id, call_tag = os.urandom(16).hex(), os.urandom(8)
 secret = os.urandom(32)
 ev = {0: [], 1: []}
@@ -1592,8 +2263,9 @@ sender = M.VideoSender("v", coder, pair[0].video_emit("v"))
 sender.start()
 time.sleep(1.5)
 got = seen[1].latest("other", "v")
-check("the other side draws the picture, sealed with the call's keys",
-      got is not None and got[2:] == (480, 270, "rgb") and
+check("the other side draws the picture, sealed with the call's keys (22.0: "
+      "its tile 3/4 of it, as the decoder's own rows)",
+      got is not None and got[2:] == (640, 360, "i420") and
       seen[1].pictures >= 25, (got and got[2:], seen[1].pictures))
 keys_before = len([1 for k, _v in ev[0] if k == "video_key"])
 pair[1].ask_video_key("v")
@@ -1874,5 +2546,1319 @@ check("asked 1440 lines of a 1080-line screen: its own 1080 sent (never "
       "more), at 1080's ceiling, not 1440's", made is not None and
       made[0].size == (1920, 1080) and made[0].kbps == tops[(1080, 30)],
       made and (made[0].size, made[0].kbps))
+
+print("\n22.0 (T): a piece lost is sent again")
+entries = [(7, 3, 2), (8, 0, M.VNACK_ALL)]
+packed = M.pack_vnack(M.ROOM_TRACK["s"], entries)
+check("an ask (PKT_VNACK, 0x0B): the track's byte, then each entry's "
+      "picture, first piece and how many (VNACK_ALL: every piece); read "
+      "back as sent", M.PKT_VNACK == 0x0B and len(packed) == 17 and
+      M.unpack_vnack(packed) == (M.ROOM_TRACK["s"], entries),
+      M.unpack_vnack(packed))
+check("...VNACK_MOST (64) entries at the most; a longer ask, or one "
+      "malformed, is not read",
+      len(M.pack_vnack(0x73, [(n, 0, 1) for n in range(99)])) == 1 + 64 * 8
+      and M.unpack_vnack(b"s" + bytes(8 * 65)) is None and
+      M.unpack_vnack(b"s" + bytes(7)) is None and
+      M.unpack_vnack(b"s") is None and M.unpack_vnack(b"") is None)
+check("the media state's \"repairs\" bit is 128, after 19.0's three",
+      M.CALL_MEDIA_FLAGS["repairs"] == 128)
+
+KEY = M.VIDEO_KEY
+HELD = M.VideoAssembler
+t0 = 100.0
+a = HELD(repair=True)
+a.gather(0, 0, 3, 1, KEY, b"a", t0)
+a.gather(0, 2, 3, 1, KEY, b"c", t0)                 # its piece 1 lost
+soon = a.asks(t0 + 0.005, 0.1)
+later = a.asks(t0 + HELD.REORDER, 0.1)
+check("a piece missing is asked for once one sent after it has been heard "
+      "for REORDER (10 ms: a way may swap two packets), not before",
+      soon == [] and later == [(0, 1, 1)], (soon, later))
+waits = a.gather(1, 0, 1, 1, 0, b"x", t0 + 0.02)
+not_yet = a.asks(t0 + 0.05, 0.1)
+again = a.asks(t0 + HELD.REORDER + 0.151, 0.1)
+check("a later picture whole waits while one before it is not; the piece "
+      "is asked for again after 1.5 round trips (150 ms here), not before",
+      waits == [] and not_yet == [] and again == [(0, 1, 1)],
+      (waits, not_yet, again))
+ready = a.gather(0, 1, 3, 1, KEY, b"b", t0 + 0.2)
+check("it comes again: both pictures handed on together, in order",
+      ready == [(1, True, b"abc"), (1, False, b"x")] and a.lost == 0 and
+      not a.need_key and not a.waiting, ready)
+check("...counted each once: 4 pieces known, 1 missed, 1 asked for, 1 come "
+      "back", (a.counts.known, a.counts.missed, a.counts.asked,
+               a.counts.back) == (4, 1, 1, 1),
+      (a.counts.known, a.counts.missed, a.counts.asked, a.counts.back))
+b = HELD(repair=True)
+b.gather(0, 0, 1, 1, KEY, b"k", t0)
+b.gather(2, 0, 1, 1, 0, b"y", t0)                    # 1: none of it came
+whole_ask = b.asks(t0 + 0.02, 0.0)
+ready = b.gather(1, 1, 2, 1, 0, b"2", t0 + 0.1) + \
+    b.gather(1, 0, 2, 1, 0, b"1", t0 + 0.1)
+check("a picture none of which came is asked for whole (VNACK_ALL); once "
+      "it comes, it and the one waiting behind it go on",
+      whole_ask == [(1, 0, M.VNACK_ALL)] and
+      ready == [(1, False, b"12"), (1, False, b"y")], (whole_ask, ready))
+check("...each of its pieces counted missed, asked for and come back",
+      (b.counts.missed, b.counts.asked, b.counts.back) == (2, 2, 2),
+      (b.counts.missed, b.counts.asked, b.counts.back))
+c = HELD(repair=True)
+for i in range(3):
+    c.gather(0, i, 5, 1, KEY, b"t", t0)              # its last two lost
+quiet = c.asks(t0 + 0.03, 0.1)
+tail = c.asks(t0 + HELD.TAIL, 0.1)
+check("a picture's last pieces lost: asked for once the stream has been "
+      "quiet for TAIL (40 ms), not before", quiet == [] and
+      tail == [(0, 3, 2)], (quiet, tail))
+d = HELD(repair=True)
+d.gather(0, 0, 1, 1, KEY, b"k", t0)
+d.gather(1, 0, 2, 1, 0, b"p", t0)                    # its second piece lost
+over = d.gather(2, 0, 1, 1, KEY, b"K", t0 + 0.05)
+check("a whole key frame goes on at once; what waited before it is given "
+      "up, neither a lost picture nor a need for a key",
+      over == [(1, True, b"K")] and d.lost == 0 and not d.need_key and
+      not d.waiting, (over, d.lost))
+
+
+def given_up(rtt, after):
+    """A stream whose picture 1 has missed a piece for `after` seconds, at
+    `rtt`, once it has looked."""
+    e = HELD(repair=True)
+    e.gather(0, 0, 1, 1, KEY, b"k", t0)
+    e.gather(1, 0, 2, 1, 0, b"p", t0)
+    e.gather(2, 0, 1, 1, 0, b"q", t0)
+    e.expire_held(t0 + after, rtt)
+    return e
+
+
+edges = [(rtt, given_up(rtt, limit - 0.02).lost,
+          given_up(rtt, limit + 0.02).lost)
+         for rtt, limit in ((0.01, 0.4), (0.1, 0.6), (0.3, 1.4), (0.5, 1.5))]
+check("a picture missing is given up after four round trips and 0.2 s, "
+      "within 0.4 and 1.5 s: 0.4, 0.6, 1.4, 1.5 s at 10, 100, 300, 500 ms",
+      all(before == 0 and after == 1 for _rtt, before, after in edges),
+      edges)
+e = given_up(0.1, 0.62)
+check("...lost, a key frame wanted, and what waited behind it skipped "
+      "until one comes", e.lost == 1 and e.need_key and e.wants_key and
+      e.skipped == 1 and not e.waiting)
+f = HELD(repair=True)
+f.gather(0, 0, 1, 1, KEY, b"k", t0)
+f.gather(1, 0, 2, 1, 0, b"p", t0)
+f.expire_held(t0 + 1.0, 0.0)                         # a key frame needed
+f.gather(2, 0, 2, 1, 0, b"x", t0 + 1.0)
+f.gather(3, 0, 2, 1, KEY, b"y", t0 + 1.0)
+f.gather(4, 0, 1, 1, 0, b"z", t0 + 1.0)
+only_key = f.asks(t0 + 1.02, 0.0)
+check("while a key frame is needed, only what may be one is asked for "
+      "(no other picture can be decoded)", only_key == [(3, 1, 1)],
+      only_key)
+g = HELD(repair=True)
+g.gather(0, 0, 1, 1, KEY, b"k", t0)
+g.gather(1, 0, 2, 1, 0, b"p", t0)                    # waits for its piece
+for n in range(2, HELD.HOLD_MOST + 1):
+    g.gather(n, 0, 1, 1, 0, b"x", t0)
+waited = (g.lost, len(g._open))
+g.gather(HELD.HOLD_MOST + 1, 0, 1, 1, 0, b"x", t0)
+check(f"HOLD_MOST ({HELD.HOLD_MOST}) pictures wait at the most; one more is "
+      "far behind: given up, a key frame wanted", waited ==
+      (0, HELD.HOLD_MOST) and g.lost >= 1 and g.wants_key and
+      len(g._open) <= 1, (waited, g.lost, len(g._open)))
+w = HELD(repair=True)
+for n in range(3000):                                # 100 s at 30 a second
+    w.gather(n, 0, 1, 1, KEY if n == 0 else 0, b"x", t0 + n / 30)
+check("a stream whose pictures all come whole (never waiting, so never "
+      "asking) keeps no more of where its newest piece moved than asks "
+      "needs: two marks, not one a piece", len(w._marks) <= 2 and
+      not w.waiting and w.whole == 3000, (len(w._marks), w.whole))
+h = HELD(repair=True)
+h.gather(0, 0, 1, 1, KEY, b"k", t0)
+at = t0
+for n in (1, 3, 5):
+    h.gather(n + 1, 0, 1, 1, 0, b"x", at)            # n never comes
+    h.asks(at + 0.02, 0.0)
+    h.expire_held(at + 0.5, 0.0)
+    at += 1.0
+proved = (h.counts.unanswered, h.unheard)
+i = HELD(repair=True)
+i.gather(0, 0, 2, 1, KEY, b"k", t0)
+i.gather(1, 0, 1, 1, 0, b"x", t0)
+i.asks(t0 + 0.02, 0.0)
+i.gather(0, 1, 2, 1, KEY, b"K", t0 + 0.1)            # came back
+at = t0 + 1.0
+for n in (2, 4, 6):
+    i.gather(n + 1, 0, 1, 1, 0, b"x", at)
+    i.asks(at + 0.02, 0.0)
+    i.expire_held(at + 0.5, 0.0)
+    at += 1.0
+check(f"REPAIR_PROOF ({M.REPAIR_PROOF}) pictures asked for and given up, "
+      "none come back: the stream knows its asks go unanswered; one piece "
+      "ever come back, and it never does", proved == (3, True) and
+      i.counts.unanswered == 3 and not i.unheard,
+      (proved, i.counts.unanswered))
+j = M.VideoAssembler()
+j.put(0, 0, 2, 1, KEY, b"a", t0)
+j.set_repair(True)
+mid = j.repair
+j.put(0, 1, 2, 1, KEY, b"b", t0)
+j.set_repair(True)
+check("repair turned on between pictures only (what is under way is 21.2.2's "
+      "to finish)", not mid and j.repair)
+j.gather(1, 0, 2, 1, 0, b"p", t0)
+j.set_repair(False)
+check("...and off: what waited given up, a key frame needed, the stream "
+      "21.2.2's again", not j.repair and j.lost == 1 and j.need_key and
+      not j.waiting and j.put(2, 0, 1, 1, KEY, b"k", t0) == (1, True, b"k"))
+
+
+class Seen:
+    """A decoder that says whether it was asked to draw each picture."""
+    codec = "h264"
+
+    def decode(self, data, box, fill):
+        drawn.append(box is not None)
+        return (b"\0" * 24, 4, 2, "rgb") if box is not None else None
+
+
+def piece(number, index, count, flags=0, data=b"d"):
+    return M._VIDEO_PIECE.pack(1, flags, number, index, count) + data
+
+
+drawn, asked_pieces, keys_for = [], [], []
+rx = M.VideoReceiver(on_key=lambda *a: keys_for.append(a),
+                     decoder=lambda codec: Seen())
+rx.show("ann", "s", (4, 2), False)
+rx.repair_for("ann", lambda track, ask: asked_pieces.append((track, ask)))
+now = time.monotonic()
+for number, index, count, flags in ((0, 0, 1, KEY), (1, 0, 2, 0),
+                                    (2, 0, 1, 0), (3, 0, 1, 0)):
+    rx._piece("ann", "s", piece(number, index, count, flags), now)
+rx._repair(now + 0.02)
+check("a receiver told that its sender repairs (repair_for) asks for what "
+      "it misses through the asker given, not for a key frame",
+      asked_pieces == [("s", [(1, 1, 1)])] and keys_for == [] and
+      rx._waiting, (asked_pieces, keys_for))
+before = len(drawn)
+rx._piece("ann", "s", piece(1, 1, 2), now + 0.1)
+check("the piece come back: three pictures handed on together, the first "
+      "two decoded and not drawn (late: catching up costs decoding only), "
+      "the last drawn", drawn[before:] == [False, False, True] and
+      rx.late == 2 and rx.pictures == 2, (drawn[before:], rx.late))
+check("...counted for the engine: 5 pieces known, 1 missed, asked for and "
+      "come back", (rx.pieces("ann").known, rx.pieces("ann").missed,
+                    rx.pieces("ann").asked, rx.pieces("ann").back) ==
+      (5, 1, 1, 1), (rx.pieces("ann").known, rx.pieces("ann").missed))
+said = Said()
+M.log.addHandler(said)
+rx2 = M.VideoReceiver(on_key=lambda *a: None, decoder=lambda codec: Seen())
+rx2.repair_for("ann", lambda track, ask: None)
+rx2._piece("ann", "s", piece(0, 0, 1, KEY), now)
+at = now + 1.0
+for n in (1, 3, 5):
+    rx2._piece("ann", "s", piece(n + 1, 0, 1), at)    # n never comes
+    rx2._repair(at + 0.02)
+    rx2._repair(at + 0.5)
+    at += 1.0
+stream = rx2._streams[("ann", "s", 0)]
+check(f"{M.REPAIR_PROOF} pictures asked for, given up, none come back: "
+      "asked for no more in this call (said once), its streams as 21.2.2's",
+      "ann" in rx2.unrepaired and not stream.repair and
+      sum("no longer repaired" in s for s in said.lines) == 1,
+      said.lines[-2:])
+M.log.removeHandler(said)
+rx2._piece("ann", "s", piece(11, 0, 1, KEY), at)
+check("...and stays so (its next piece taken as 21.2.2 takes it)",
+      not rx2._streams[("ann", "s", 0)].repair)
+plain = M.VideoReceiver(on_key=lambda *a: None, decoder=lambda codec: Seen())
+plain._piece("bob", "s", piece(0, 0, 1, KEY), now)
+check("a receiver not told (a room's members, an app before 22.0): its "
+      "streams 21.2.2's", not plain._streams[("bob", "s", 0)].repair and
+      not plain._waiting)
+live = M.VideoReceiver(on_key=lambda *a: None, decoder=lambda codec: Seen())
+heard_asks = []
+live.repair_for("cy", lambda track, ask: heard_asks.append(time.monotonic()))
+live.start()
+live.put("cy", "s", piece(0, 0, 1, KEY))
+live.put("cy", "s", piece(1, 1, 2))                  # its first piece lost
+gap_at = time.monotonic()
+until = gap_at + 1.0
+while not heard_asks and time.monotonic() < until:
+    time.sleep(0.002)
+live.stop()
+check("its thread looks every ASK_EVERY (10 ms) while a stream waits: the "
+      "ask goes within a tenth of a second, not at the next 0.1 s check",
+      heard_asks and heard_asks[0] - gap_at < 0.1,
+      heard_asks and heard_asks[0] - gap_at)
+
+print("\n22.0 (T): what was sent kept, and sent again")
+kept = M.KeptPieces()
+kept.keep(1, 0, 2, b"a", 10.0)
+kept.keep(1, 1, 2, b"b", 10.0)
+kept.keep(2, 0, 1, b"c", 11.0)
+first = kept.again([(1, 0, M.VNACK_ALL)], 10.06, 0.05)
+twice = kept.again([(1, 0, 1)], 10.07, 0.05)
+gone_not = kept.again([(3, 0, 1), (2, 1, 1)], 11.1, 0.05)
+check("pieces kept by track, picture and piece; asked for, sent again; not "
+      "again within half a round trip; one not sent yet, not at all (and "
+      "no key frame for it)", first == ([b"a", b"b"], False) and
+      twice == ([], False) and gone_not == ([], False),
+      (first, twice, gone_not))
+counted = [kept.again([(1, 0, 1)], 10.0 + n, 0.05)[0] for n in (1, 2, 3)]
+check(f"...{M.VIDEO_RESENDS} times at the most", counted == [[b"a"], [b"a"],
+                                                            []], counted)
+kept.keep(3, 0, 1, b"d", 12.5)
+check(f"...kept {M.VIDEO_KEEP:.0f} s: one asked for after that is gone, and "
+      "a key frame is the way", kept.again([(1, 1, 1)], 12.6, 0.05) ==
+      ([], True))
+big_kept = M.KeptPieces()
+for n in range(M.VIDEO_KEEP_BYTES // 1000 + 10):
+    big_kept.keep(n, 0, 1, bytes(1000), 20.0)
+check(f"...and {M.VIDEO_KEEP_BYTES >> 20} MB a track at the most",
+      big_kept._bytes <= M.VIDEO_KEEP_BYTES and
+      big_kept.again([(0, 0, 1)], 20.1, 0.0)[1], big_kept._bytes)
+restarted = M.KeptPieces()
+restarted.keep(500, 0, 1, b"old", 30.0)
+restarted.keep(0, 0, 1, b"new", 30.1)
+check("...a sender started again (numbered from 0): what it kept before "
+      "is let go", list(restarted._pictures) == [0])
+
+call_id, call_tag, secret = os.urandom(16).hex(), os.urandom(8), \
+    os.urandom(32)
+told, out = [], []
+sender = M.CallEngine(call_id, call_tag, 0, None, "",
+                      on_event=lambda k, v: told.append((k, v)))
+sender.keys = M.CallKeys(secret, call_id, call_tag, caller=True)
+theirs_keys = M.CallKeys(secret, call_id, call_tag, caller=False)
+sender._paths = lambda now: ["relay"]
+sender._emit = lambda path, packet, to=None: out.append(packet)
+their_state = {"shows": {"v": (0, 0), "s": (1280, 720)}, "whole": 0,
+               "lost": 0, "decoders": ["h264"], "repairs": True,
+               "pieces": (0, 0)}
+sender.their_media = dict(their_state)
+emit = sender.video_emit("s")
+for i in range(3):
+    emit(0, 0, M._VIDEO_PIECE.pack(1, 0, 7, i, 3) + bytes([i]) * 10)
+opened = [theirs_keys.open(p) for p in out]
+check("to a peer that repairs, each piece sent is kept, and counted (a "
+      "plain count for the session's account)",
+      len(sender._kept["s"]._pictures[7][1]) == 3 and
+      sender.pieces_sent == 3 and all(opened), sender.pieces_sent)
+sender.rtt_ms, sender._vkbps["s"] = 100, 8000
+now = time.monotonic()
+sender._asked(M.pack_vnack(0x73, [(7, 1, 1)]), now + 0.06)
+sender._send_repairs(now + 0.06)
+again = [theirs_keys.open(p) for p in out[3:]]
+check("a piece asked for (PKT_VNACK heard) is sent again, sealed anew: a "
+      "sequence number of its own, which the other side opens (a packet "
+      "sealed once cannot go twice: theirs refuses a number seen)",
+      len(again) == 1 and again[0] is not None and
+      again[0][0] == M.PKT_VIDEO and again[0][3] == opened[1][3] and
+      again[0][1] != opened[1][1] and theirs_keys.open(out[1]) is None and
+      sender.pieces_resent == 1, again)
+sender._kept["s"].keep(9, 0, 1, b"x", now)
+sender._kept["s"]._pictures.pop(7)                  # as after VIDEO_KEEP
+for later in (0.1, 0.2, 0.7):
+    sender._asked(M.pack_vnack(0x73, [(7, 0, 1)]), now + later)
+check("a piece asked for that is no longer kept: a key frame made instead "
+      "(as PKT_VKEY), twice a second at the most",
+      told.count(("video_key", "s")) == 2 and sender.keys_theirs == 2, told)
+burst_due = []
+sender.their_media = dict(their_state)
+for n in range(20, 120):
+    sender._kept["s"].keep(n, 0, 1, bytes(M.VIDEO_PIECE_BYTES), now)
+sender._resend["s"].clear()
+sender._asks = 0
+for n in range(20, 120, 10):
+    sender._asked(M.pack_vnack(0x73, [(m, 0, 1) for m in range(n, n + 10)]),
+                  now + 1.0)
+sent_before = len(out)
+began = time.perf_counter()
+sender._send_repairs(now + 1.0)
+took = time.perf_counter() - began
+at_once = len(out) - sent_before
+sender._send_repairs(now + 1.03)
+then = len(out) - sent_before - at_once
+check(f"pieces sent again go through a bucket of their own: "
+      f"{M.VIDEO_BURST} at once, then {M.REPAIR_SHARE:.0%} of the track's "
+      f"plan (8 Mbit/s: 15 a 30 ms); the rest waits, and the engine's "
+      f"thread does not ({took * 1000:.1f} ms)",
+      M.VIDEO_BURST - 1 <= at_once <= M.VIDEO_BURST and 14 <= then <= 16
+      and took < 0.05 and sender._resend["s"], (at_once, then))
+sender._asks_at, sender._asks = now + 2.0, 0
+for n in range(M.REPAIR_ASKS + 5):
+    sender._asked(M.pack_vnack(0x73, [(999, 0, 1)]), now + 2.0)
+check(f"...and {M.REPAIR_ASKS} asks a second are read at the most",
+      sender._asks == M.REPAIR_ASKS)
+sender.their_media = dict(their_state, repairs=False)
+sender._repairs_changed()
+out.clear()
+emit(0, 0, M._VIDEO_PIECE.pack(1, 0, 8, 0, 1) + b"z")
+sender._asked(M.pack_vnack(0x73, [(8, 0, 1)]), time.monotonic() + 1)
+sender._send_repairs(time.monotonic() + 1)
+check("to a peer before 22.0 (no repairs bit): nothing kept, an ask not "
+      "read, the piece sent once (21.2.2's)", len(out) == 1 and
+      not sender._kept["s"]._pictures and not sender._resend["s"])
+
+print("\n22.0 (T): a picture too large for a receiver")
+sender.their_media = dict(their_state)
+did = []
+coder = types.SimpleNamespace(
+    plan=[(0, 1440, 30, 8000)],
+    ask_key=lambda layer=None: did.append(("key", layer)),
+    put_aside=lambda layer: did.append(("aside", layer)))
+too_big = bytes((M.VIDEO_MAX_PIECES + 1) * M.VIDEO_PIECE_BYTES)
+pictures = M.VideoSender("s", coder, emit)
+out.clear()
+pictures._send([(0, "h264", True, too_big)])
+check(f"a picture of more than VIDEO_MAX_PIECES ({M.VIDEO_MAX_PIECES}) "
+      "pieces, to a peer that repairs: none of it sent (no receiver takes "
+      "it), the coder asked for a key frame, its number left to the next",
+      out == [] and did == [("key", 0)] and pictures._numbers[0] == 0 and
+      pictures.pictures == 0, (len(out), did))
+step = sender._jobs.get_nowait()
+step()
+check("...and its ceiling a step down at once (the next check is now)",
+      "s" in sender._vdown and sender._vadapted == 0.0)
+pictures._send([(0, "h264", True, too_big)])
+check("...twice running: the coder put aside if a chip's (put_aside)",
+      did[-1] == ("aside", 0), did)
+pictures._send([(0, "h264", False, b"small")])
+check("...a picture that fits goes, numbered on from there",
+      pictures._numbers[0] == 1 and len(out) == 1)
+
+
+class Chip:
+    def __init__(self, name):
+        self.name, self.closed = name, False
+
+    def close(self):
+        self.closed = True
+
+
+for name in ("h264_nvenc", "libx264"):
+    held_coder = types.SimpleNamespace(_coders={0: [Chip(name)]})
+    M.FfmpegVideoCoder.put_aside(held_coder, 0)
+    if name == "h264_nvenc":
+        aside = (not held_coder._coders, name in M._VIDEO_CAN.get("bad", ()))
+        M._VIDEO_CAN.get("bad", set()).discard(name)
+check("FfmpegVideoCoder.put_aside: a chip's coder put aside, not used again "
+      "this run; x264 kept (it keeps to its VBV)",
+      aside == (True, True) and held_coder._coders, aside)
+sender.their_media = dict(their_state, repairs=False)
+out.clear()
+pictures._send([(0, "h264", True, too_big)])
+check("to a peer before 22.0, sent as 21.2.2 sends it (its receiver gives "
+      "it up and asks for a key frame)",
+      len(out) == M.VIDEO_MAX_PIECES + 1, len(out))
+check(f"a screen's ceiling never above {M.SCREEN_MOST} kbit/s, where "
+      f"SCREEN_VBV of a second is {M.VIDEO_MAX_PIECES} pieces",
+      M.SCREEN_MOST * 1000 * M.SCREEN_VBV / 8 == M.VIDEO_MAX_PIECES *
+      M.VIDEO_PIECE_BYTES)
+plans = []
+tall = M.CallEngine(os.urandom(16).hex(), os.urandom(8), 0, None, "",
+                    on_event=lambda k, v: plans.append(v)
+                    if k == "video_plan" else None)
+tall.path, tall.screen_ask = "direct", (2160, 60)
+tall._plan_screen(0.0, "h264", 100.0)
+check("...a screen asked at 2,160 lines, 60 a second (its steps from 34 "
+      "Mbit/s): planned at that ceiling", plans[-1][1][2] == M.SCREEN_MOST,
+      plans[-1:])
+tall.sock.close()
+sender.sock.close()
+
+print("\n22.0 (T): the rate, with a peer that repairs and with one before")
+
+
+def planner(flags):
+    """A call's engine planning this side's screen (flags 4) or camera
+    (2), straight to the other side, and its checks: each `checked(...)`
+    is the next, 2 s on, with `known` more of this side's pieces they knew
+    of, `missed` of them not from their first sending, `sent` kbit/s of
+    the track meanwhile; what it planned."""
+    plans = []
+    engine = M.CallEngine(os.urandom(16).hex(), os.urandom(8), 0, None, "",
+                          on_event=lambda k, v: plans.append(v)
+                          if k == "video_plan" else None)
+    engine.path, engine.media = "direct", {"flags": flags, "shows": {}}
+    engine.screen_ask = (1080, 30)
+    track = "s" if flags == 4 else "v"
+    seen = {"at": 100.0, "known": 0, "missed": 0}
+
+    def checked(known=500, missed=0, repairs=True, sent=0, whole=0, lost=0):
+        seen["known"] += known
+        seen["missed"] += missed
+        engine.their_media = dict(
+            their_state, repairs=repairs, whole=whole, lost=lost,
+            pieces=(seen["known"], seen["missed"]),
+            shows={"v": (1280, 720), "s": (1920, 1080)})
+        engine._vbytes[track] += int(sent * 1000 / 8 * 2.0)
+        engine._adapt_video(seen["at"])
+        seen["at"] += 2.0
+        return plans[-1][1][2] if track == "s" else plans[-1][1][0]
+    return engine, checked
+
+
+steps = M.screen_steps(1080, 30)
+rate, checked = planner(4)
+start = next(i for i, kbps in enumerate(steps) if kbps <= M.SCREEN_START)
+begun = [checked(known=0)] + [checked() for _ in range(start)]
+check(f"a share to a peer that repairs starts at the highest step no more "
+      f"than SCREEN_START ({M.SCREEN_START} kbit/s: {steps[start]} at 1,080 "
+      f"lines, its key frames small enough for a home router's queue), and "
+      f"goes up a step each clean check", start > 0 and
+      begun == [steps[start - n] for n in range(start + 1)], begun)
+held_at = [checked(missed=20), checked(missed=10)]
+check("2 to 10 % of the pieces not from their first sending: held (a "
+      "lossy way is not a narrow one)", held_at == [steps[0], steps[0]],
+      held_at)
+down = checked(missed=105, sent=6000)
+check(f"21 % of them, 6 Mbit/s sent: down to the highest step under 0.85 x "
+      f"0.79 x 6,000 kbit/s ({steps[2]})", down == steps[2], down)
+one = checked(missed=55, sent=10000)
+check("...one step at the least", one == steps[3], one)
+back = [checked() for _ in range(14)]
+lifted = checked()
+check(f"once one was not clean, up only after three clean checks, as before, "
+      f"and not to a step the way could not carry in the last "
+      f"{M.REPAIR_RETRY:.0f} s (each try stopped the picture on a narrow "
+      f"upload)", back == [steps[3]] * 14 and lifted == steps[2],
+      (back, lifted))
+few = [checked(known=30, missed=1), checked(known=30)]
+check(f"a check of fewer than REPAIR_SAMPLE ({M.REPAIR_SAMPLE}) pieces (a "
+      "still screen): held when any was missed, else clean",
+      rate._vclean["s"] == 1 and few == [steps[2], steps[2]], few)
+rate._too_large("s")
+small = checked(known=40)
+check("a picture too large (refused): a step down at once",
+      small == steps[3] and not rate._vdown, small)
+check("...their share of this side's pieces at the last check, kept for "
+      "the session's account", rate.their_loss == 0.0)
+rate.sock.close()
+old, checked = planner(4)
+older = [checked(known=0, repairs=False),
+         checked(known=0, repairs=False, whole=95, lost=5),
+         checked(known=0, repairs=False, whole=195, lost=5),
+         checked(known=0, repairs=False, whole=295, lost=5),
+         checked(known=0, repairs=False, whole=395, lost=5)]
+check("with a peer before 22.0, 21.2.2's rule in every number: the highest "
+      "step first, a step down at 5 % of pictures lost, up after six clean "
+      "seconds", older == [steps[0], steps[1], steps[1], steps[1],
+                           steps[0]] and old.their_loss == 0.0, older)
+old.sock.close()
+cam, checked = planner(2)
+rungs = [checked(known=0), checked(missed=20), checked(missed=110, sent=1600)]
+check("a camera to a peer that repairs: its rung held at 4 %, down at 22 % "
+      "to the highest under 0.85 x 0.78 x what was sent (1.6 Mbit/s: 480p; "
+      "no parity to leave room for: G, a way that did not carry what was "
+      "sent sends none)", rungs == [720, 720, 480] and cam._parity_k == 0,
+      rungs)
+cam.sock.close()
+
+print("\n22.0 (T): the media state, older apps, the input, the counts")
+media_out = []
+state = M.CallEngine(os.urandom(16).hex(), os.urandom(8), 0, None, "",
+                     on_event=lambda k, v: None)
+state._send = lambda ptype, payload: media_out.append((ptype, payload))
+state._say_media(1000.0)
+payload = media_out[-1][1]
+old_view = M._CALL_MEDIA.unpack_from(payload)
+check("PKT_MEDIA: 21.2.2's 18 bytes as they were (an app before 22.0 reads "
+      "those alone), the repairs bit among the flags, then the two counts, "
+      "then (G) the pictures sent of camera and screen",
+      len(payload) == M._CALL_MEDIA.size + 16 and old_view[0] & 128 and
+      M._CALL_MEDIA_PIECES.unpack_from(payload, M._CALL_MEDIA.size) ==
+      (0, 0) and M._CALL_MEDIA_TOLD.unpack_from(
+          payload, M._CALL_MEDIA.size + 8) == (0, 0), payload)
+state._heard_media(M._CALL_MEDIA.pack(4, 1, 0, 0, 0, 0, 5, 1))
+check("an app before 22.0's media state (18 bytes, no repairs bit): no "
+      "counts, not repairing", state.their_media["pieces"] is None and
+      not state.their_media["repairs"] and not state._repairing())
+state._heard_media(M._CALL_MEDIA.pack(4 | 128, 1, 0, 0, 0, 0, 5, 1) +
+                   M._CALL_MEDIA_PIECES.pack(900, 12))
+check("a 22.0 app's: its counts of this side's pieces, and repairing",
+      state.their_media["pieces"] == (900, 12) and state._repairing())
+state.video = M.VideoReceiver(on_key=lambda *a: None)
+state.video.unrepaired.add(state.video_who)
+state._say_media(1001.0)
+check("this side's asks proved unanswered: it no longer says it repairs "
+      "(so neither side asks or keeps), and its receiver is told",
+      not state.repairs and not media_out[-1][1][0] & 128 and
+      state.video_who not in state.video._askers and
+      not state._repairing())
+state.sock.close()
+sent_times = []
+tick = {"now": 10.0}
+inp = M.CallEngine(os.urandom(16).hex(), os.urandom(8), 0, None, "",
+                   on_event=lambda k, v: None)
+
+
+def input_sent():
+    sent_times.append(round(tick["now"], 3))
+    inp._input_sent = tick["now"]
+
+
+inp._send_input_now = input_sent
+inp.controlling, inp._input_until, inp._input_sent = True, 11.0, 10.0
+for n in range(1, 101):                   # each turn of the loop
+    tick["now"] = 10.0 + n * 0.021
+    inp._resend_input(tick["now"])
+soon = [t for t in sent_times if t < 10.1]
+rest = [t for t in sent_times if 10.1 <= t < 11.0]
+after = [t for t in sent_times if t >= 11.0]
+check("the input packet again at each turn of the loop (20 ms) for a "
+      "tenth of a second after an event (a click lost waited 100 ms), ten "
+      "times a second for the rest of it, then twice a second",
+      soon == [10.021, 10.042, 10.063, 10.084] and len(rest) == 8 and
+      len(after) == 2, sent_times)
+inp.sock.close()
+
+print("\n22.0 (T): engine to engine, pieces lost on the way")
+
+
+class Pictures:
+    """A coder handing out a picture of three pieces 30 times a second,
+    the first and each one asked for a key frame."""
+
+    def __init__(self):
+        self.plan, self.key, self.at = [(0, 1080, 30, 3000)], True, 0.0
+        self.made = 0
+
+    def ask_key(self, layer=None):
+        self.key = True
+
+    def poll(self, _timeout):
+        time.sleep(max(0.0, self.at + 1 / 30 - time.monotonic()))
+        self.at = time.monotonic()
+        key, self.key = self.key, False
+        self.made += 1
+        return [(0, "h264", key, bytes([self.made % 256]) * 2500)]
+
+
+def engines_with_loss(viewer_repairs, parity=None):
+    """A screen shared from engine 0 to engine 1 for two seconds, the way
+    losing the first sending of every third picture's second piece:
+    (pictures made, the viewer's stream, key frames asked, pieces lost on
+    the way, the sender's engine). 22.0 (F): `parity`, the sender's group
+    size for each picture (none by default)."""
+    call_id, call_tag = os.urandom(16).hex(), os.urandom(8)
+    ev = {0: [], 1: []}
+    pair, coder = {}, Pictures()
+
+    def heard(role, kind, value):
+        ev[role].append((kind, value))
+        if role == 0 and kind == "video_key":    # as CallVideo.ask_key
+            coder.ask_key()
+    for role in (0, 1):
+        pair[role] = M.CallEngine(
+            call_id, call_tag, role, None, "", audio_factory=M.CallAudio,
+            on_event=lambda k, v, r=role: heard(r, k, v))
+        pair[role].set_keys(M.CallKeys(secret, call_id, call_tag,
+                                       caller=role == 0))
+    pair[1].repairs = viewer_repairs
+    pair[0].add_candidates(pair[1].candidates())
+    pair[1].add_candidates(pair[0].candidates())
+    viewer = M.VideoReceiver(on_key=lambda *a: pair[1].ask_video_key(a[1]),
+                             decoder=lambda codec: Seen())
+    viewer.show("other", "s", (4, 2), False)
+    lost_once, taken = set(), viewer.put
+
+    def lossy(who, track, payload):
+        _cid, flags, number, index, _count = \
+            M._VIDEO_PIECE.unpack_from(payload)
+        if number % 3 == 1 and index == 1 and number not in lost_once \
+                and not flags & M.VIDEO_PARITY:
+            lost_once.add(number)
+            return
+        taken(who, track, payload)
+    viewer.put = lossy
+    viewer.start()
+    pair[1].video, pair[1].video_who = viewer, "other"
+    for role in (0, 1):
+        pair[role].start()
+    for _ in range(100):
+        if pair[0].path == "direct" and pair[1].path == "direct":
+            break
+        time.sleep(0.03)
+    pair[0].set_media(True, False, True)            # 0 shares its screen
+    pair[1].set_media(True, False, False, shows={"s": (4, 2)})
+    for _ in range(100):
+        if "s" in pair[0]._vkbps:
+            break
+        time.sleep(0.03)
+    sending = M.VideoSender("s", coder, pair[0].video_emit("s"), parity)
+    sending.start()
+    time.sleep(2.0)
+    sending.stop()
+    time.sleep(0.5)
+    keys = len([1 for k, _v in ev[0] if k == "video_key"])
+    stream = viewer._streams.get(("other", "s", 0))
+    for role in (0, 1):
+        pair[role].stop()
+    viewer.stop()
+    return coder.made, stream, keys, len(lost_once), pair[0]
+
+
+made, stream, keys, lost_on_way, sending_engine = engines_with_loss(True)
+check(f"both sides repair: of {made} pictures, the way lost a piece of "
+      f"{lost_on_way}; each sent again and come, every picture whole, no "
+      f"key frame asked for but the first's", stream is not None and
+      stream.repair and stream.lost == 0 and stream.whole >= made - 2 and
+      keys == 0 and sending_engine.pieces_resent >= lost_on_way - 1 and
+      sending_engine.pieces_resent > 0,
+      (made, stream and (stream.whole, stream.lost), keys,
+       sending_engine.pieces_resent))
+made, stream, keys, lost_on_way, sending_engine = engines_with_loss(False)
+check(f"a viewer before 22.0 (no repairs bit): as 21.2.2, nothing kept or "
+      f"sent again, a picture lost for each piece lost ({lost_on_way}), and "
+      f"key frames asked for", stream is not None and not stream.repair and
+      stream.lost >= lost_on_way - 1 and keys >= 1 and
+      sending_engine.pieces_resent == 0 and
+      not sending_engine._kept["s"]._pictures,
+      (made, stream and (stream.whole, stream.lost), keys))
+
+print("\n22.0 (F): parity sent ahead")
+rnd = random.Random(22)
+
+
+def cut(count):
+    """A picture's bytes, random, cut into `count` pieces, the last short."""
+    return rnd.randbytes((count - 1) * M.VIDEO_PIECE_BYTES +
+                         rnd.randrange(1, M.VIDEO_PIECE_BYTES))
+
+
+def through(data, size, lost=(), parity_lost=(), parity_first=False):
+    """A picture (a key frame, number 5) and its parity in groups of
+    `size` into a stream that repairs, the data pieces in `lost` and the
+    parity pieces in `parity_lost` lost on the way: (what it handed on,
+    the stream)."""
+    pieces = M.video_pieces(data)
+    sends = [(i, 0, p) for i, p in enumerate(pieces) if i not in lost]
+    extra = [(j, M.VIDEO_PARITY, p)
+             for j, p in enumerate(M.parity_pieces(pieces, size))
+             if j not in parity_lost]
+    stream, ready = HELD(repair=True), []
+    for index, flag, payload in (extra + sends if parity_first
+                                 else sends + extra):
+        ready += stream.gather(5, index, len(pieces), 1, KEY | flag,
+                               payload, t0)
+    return ready, stream
+
+
+two = M.video_pieces(bytes(range(256)) * 4 + b"xyz")
+pair_parity = M.parity_pieces(two, 2)
+single = M.parity_pieces(two, 1)
+alone = M.parity_pieces([b"tiny"], 10)
+check("a parity piece (VIDEO_PARITY 0x20): how many groups and the last "
+      "piece's length, then the XOR of its group's pieces, each padded with "
+      "zeros to VIDEO_PIECE_BYTES (a picture of one piece: to its length)",
+      M.VIDEO_PARITY == 0x20 and len(pair_parity) == 1 and
+      pair_parity[0][:3] == M._PARITY_HEAD.pack(1, 27) and
+      pair_parity[0][3:] == bytes(
+          x ^ y for x, y in zip(two[0], two[1].ljust(1000, b"\0"))) and
+      [p[3:] for p in single] == [two[0], two[1].ljust(1000, b"\0")] and
+      alone == [M._PARITY_HEAD.pack(1, 4) + b"tiny"],
+      (len(pair_parity), [len(p) for p in single], alone))
+check("...read back as made; one that cannot be (its group past how many, "
+      "more groups than pieces, a parity of the wrong length) is not read",
+      M.parity_read(0, 2, pair_parity[0]) == (1, 27, pair_parity[0][3:]) and
+      M.parity_read(1, 2, pair_parity[0]) is None and
+      M.parity_read(0, 2, M._PARITY_HEAD.pack(3, 27) + bytes(1000)) is None
+      and M.parity_read(0, 2, pair_parity[0][:-1]) is None and
+      M.parity_read(0, 2, b"\x01") is None)
+wrong = []
+for count in range(1, 13):
+    data = cut(count)
+    for size in range(1, 13):
+        for lost in range(count):
+            ready, stream = through(data, size, lost={lost})
+            if ready != [(1, True, data)] or stream.counts.rebuilt != 1:
+                wrong.append((count, size, lost))
+check("a picture of 1 to 12 pieces, its last short, in groups of 1 to 12: "
+      "any one piece lost is rebuilt from its group's parity, byte for "
+      "byte, at once (nothing asked, nothing waited for)", not wrong,
+      wrong[:5])
+wrong, tried = [], 0
+for _ in range(30):
+    count = rnd.randrange(1, M.VIDEO_MAX_PIECES + 1)
+    data = cut(count)
+    for size in (1, 2, 3, 5, 10, 25, M.VIDEO_MAX_PIECES):
+        groups = min(255, -(-count // size))
+        lost = {rnd.choice(range(j, count, groups)) for j in range(groups)}
+        ready, stream = through(data, size, lost=lost)
+        tried += 1
+        if ready != [(1, True, data)] or stream.counts.rebuilt != len(lost):
+            wrong.append((count, size, len(lost)))
+check(f"...random pictures of 1 to 600 pieces, in groups of 1 to 600 (255 "
+      f"groups at the most): one piece lost in every group at once, each "
+      f"rebuilt ({tried} pictures)", not wrong, wrong[:5])
+data = cut(20)                       # groups of 5: four, piece i in i mod 4
+ready, stream = through(data, 5, lost={0, 4, 9})
+asked = stream.asks(t0 + HELD.TAIL, 0.1)
+check("...two lost in one group: neither rebuilt; once its parity has had "
+      "its time one is asked for, not both (the parity rebuilds the other "
+      "once it is back: asked for too, it would come twice); the other "
+      "group's one rebuilt; both counted missed",
+      ready == [] and stream.counts.rebuilt == 1 and asked == [(5, 0, 1)]
+      and (stream.counts.missed, stream.counts.asked) == (3, 1),
+      (ready, asked, stream.counts.missed, stream.counts.asked))
+back = stream.gather(5, 0, 20, 1, KEY, M.video_pieces(data)[0], t0 + 0.2)
+check("...it come back: the other rebuilt from the parity at once, the "
+      "picture whole, nothing counted twice", back == [(1, True, data)] and
+      stream.counts.rebuilt == 2 and stream.counts.missed == 3, back)
+data = cut(30)                       # groups of 5: six
+ready, stream = through(data, 5, lost=set(range(10, 16)))
+check("...a run of G lost in a row (6 here) is one a group: all rebuilt",
+      ready == [(1, True, data)] and stream.counts.rebuilt == 6)
+data = cut(12)
+first = HELD(repair=True)
+nothing = first.gather(5, 0, 12, 1, KEY | M.VIDEO_PARITY,
+                       M.parity_pieces(M.video_pieces(data), 4)[0], t0)
+said = first._open[5].pieces is not None and \
+    len(first._open[5].pieces) == 12 and first.key_coming
+ready, stream = through(data, 4, lost={3}, parity_first=True)
+check("a parity piece may be the first heard of its picture: it says how "
+      "many pieces (and that a key frame is on its way); the rest come, one "
+      "lost, rebuilt", nothing == [] and said and
+      ready == [(1, True, data)], ready)
+quiet = HELD(repair=True)
+d1, d2 = cut(3), cut(6)
+p1, p2 = M.video_pieces(d1), M.video_pieces(d2)
+par2 = M.parity_pieces(p2, 3)         # two groups: 0, 2, 4 and 1, 3, 5
+for i, part in enumerate(p1):
+    quiet.gather(0, i, 3, 1, KEY, part, t0)
+quiet.gather(0, 0, 3, 1, KEY | M.VIDEO_PARITY, M.parity_pieces(p1, 3)[0], t0)
+for i in (0, 1, 3, 4, 5):            # its piece 2 lost
+    quiet.gather(1, i, 6, 1, 0, p2[i], t0 + 0.01)
+early = quiet.asks(t0 + 0.01 + HELD.REORDER, 0.1)
+done = quiet.gather(1, 0, 6, 1, M.VIDEO_PARITY, par2[0], t0 + 0.03) + \
+    quiet.gather(1, 1, 6, 1, M.VIDEO_PARITY, par2[1], t0 + 0.03)
+later = quiet.asks(t0 + 0.03 + HELD.TAIL, 0.1)
+counted = (quiet.counts.known, quiet.counts.missed, quiet.counts.asked,
+           quiet.counts.rebuilt)
+check("no double repair: while parity is coming, a piece lost is not asked "
+      "for before its picture's parity has had its time; the parity "
+      "rebuilds it, and nothing is ever asked for",
+      early == [] and later == [] and done == [(1, False, d2)], (early, later))
+check("...counted: known and missed (not from its first sending, so the "
+      "sender goes on seeing the loss), rebuilt, not asked",
+      counted == (9, 1, 0, 1), counted)
+for i in (0, 1, 3, 4, 5):            # its piece 2 lost again,
+    quiet.gather(2, i, 6, 1, 0, p2[i], t0 + 0.05)
+quiet.gather(2, 1, 6, 1, M.VIDEO_PARITY, par2[1], t0 + 0.05)   # and parity 0
+lost_too = quiet.asks(t0 + 0.05 + HELD.REORDER, 0.1)
+check("...its group's parity lost too: asked for once its picture's last "
+      "parity piece has been heard REORDER ago", lost_too == [(2, 2, 1)],
+      lost_too)
+plain_stream = HELD(repair=True)
+for i in (0, 1, 3, 4, 5):
+    plain_stream.gather(1, i, 6, 1, KEY, p2[i], t0)
+check("...with no parity coming (T alone), the same loss is asked for "
+      "after REORDER, as before", plain_stream.asks(t0 + HELD.REORDER, 0.1)
+      == [(1, 2, 1)])
+drawn.clear()
+no_parity = M.VideoReceiver(on_key=lambda *a: None,
+                            decoder=lambda codec: Seen())
+no_parity.show("dee", "s", (4, 2), False)
+one = cut(1)
+no_parity._piece("dee", "s", piece(
+    0, 0, 1, KEY | M.VIDEO_PARITY, M.parity_pieces([one], 3)[0]), t0)
+after_parity = (no_parity.pictures, len(drawn),
+                len(no_parity._streams[("dee", "s", 0)]._open))
+no_parity._piece("dee", "s", piece(0, 0, 1, KEY, one), t0)
+check("a stream that does not repair (a room's, an app before 22.0, repair "
+      "proved off) never takes a parity piece for a picture's: alone it "
+      "makes nothing (a picture of one piece's parity is that piece, with "
+      "a head), and the piece itself then decodes as before",
+      after_parity == (0, 0, 0) and no_parity.pictures == 1, after_parity)
+sizes = M.CallEngine(os.urandom(16).hex(), os.urandom(8), 0, None, "",
+                     on_event=lambda k, v: None)
+chosen = [sizes._parity_size(s) for s in
+          (0.0, 0.0, 0.004, 0.02, 0.05, 0.001, 0.001, 0.001, 0.0)]
+check(f"the group size by their share reported: none on a clean way; "
+      f"{M.PARITY_GROUPS[0][1]}, {M.PARITY_GROUPS[1][1]}, "
+      f"{M.PARITY_GROUPS[2][1]} as it rises; none again once under "
+      f"{M.PARITY_OFF:.1%} for {M.PARITY_CLEAN} checks running",
+      chosen == [0, 0, 10, 5, 3, 10, 10, 0, 0], chosen)
+sizes._parity_k = 5
+asks_size = sizes.video_parity("s")
+sizes.their_media = dict(their_state, repairs=False)
+with_old = asks_size()
+sizes.their_media = dict(their_state)
+check("...what each picture's sender asks (video_parity): 0 with a peer "
+      "that does not repair, whatever their share", with_old == 0 and
+      asks_size() == 5 and sizes._parity_size(None) == 0)
+sizes.sock.close()
+roomy = M.CallEngine(os.urandom(16).hex(), os.urandom(8), 0, None, "",
+                     on_event=lambda k, v: told.append((k, v)))
+roomy.path, roomy.media = "relay", {"flags": 4, "shows": {}}
+roomy.relay_pps, roomy.relay_kbps = 1000, 8000
+roomy.their_media = dict(their_state)
+roomy._parity_k, roomy.their_loss = 5, 0.03
+budget, room = roomy._video_budget(), roomy._video_room()
+roomy.screen_ask, roomy._sfps, roomy._sstep = (1440, 30), 30, 0
+roomy._vplanned["s"], roomy._vkbps["s"] = (1440, "h264", 30), 12300
+told.clear()
+roomy._plan_screen(0.0, "h264", 100.0, 0.0)
+planned = told[-1][1][1][2] if told else None
+roomy.their_media = dict(their_state, repairs=False)
+as_before = roomy._video_room()
+check(f"room on the way: with a peer that repairs the plan leaves room "
+      f"for its parity (one in 5) and the pieces sent again (3 % lately), "
+      f"within the budget ({budget} kbit/s through the relay: {room}); the "
+      f"screen at its top is planned at that; an older peer's as before",
+      room == int(budget / 1.23) and planned == room and
+      as_before == budget, (budget, room, planned, as_before))
+roomy.sock.close()
+flags_sent = []
+plain_coder = types.SimpleNamespace(plan=[], ask_key=lambda layer=None: None)
+M.VideoSender("s", plain_coder, lambda layer, flags, payload:
+              flags_sent.append(flags))._send([(0, "h264", True,
+                                                bytes(5000))])
+room_flags = list(flags_sent)
+flags_sent.clear()
+M.VideoSender("s", plain_coder, lambda layer, flags, payload:
+              flags_sent.append(flags), lambda: 5)._send(
+    [(0, "h264", True, bytes(5000))])
+check("a sender given no group size (a room's) sends no parity; one given "
+      "it (a 1-to-1 call's) sends each picture's after its pieces, through "
+      "the same pace",
+      len(room_flags) == 5 and not any(f & M.VIDEO_PARITY
+                                       for f in room_flags) and
+      len(flags_sent) == 6 and flags_sent[-1] & M.VIDEO_PARITY and
+      not any(f & M.VIDEO_PARITY for f in flags_sent[:5]), flags_sent)
+sender.their_media = dict(their_state)
+before_sent, before_parity = sender.pieces_sent, sender.pieces_parity
+emit(0, M.VIDEO_PARITY, M._VIDEO_PIECE.pack(
+    1, M.VIDEO_PARITY, 30, 0, 2) + M._PARITY_HEAD.pack(1, 5) + bytes(1000))
+check("parity sent is counted (pieces_parity, among pieces_sent: the "
+      "session's account), and never kept to be sent again",
+      sender.pieces_parity == before_parity + 1 and
+      sender.pieces_sent == before_sent + 1 and
+      30 not in sender._kept["s"]._pictures)
+counting = M.CallEngine(os.urandom(16).hex(), os.urandom(8), 0, None, "",
+                        on_event=lambda k, v: None)
+counting._send = lambda ptype, payload: None
+counting.video = M.VideoReceiver(on_key=lambda *a: None)
+counting.video.pieces(counting.video_who).rebuilt = 7
+counting._say_media(2000.0)
+check("...and the pieces this side's receiver rebuilt (pieces_rebuilt), "
+      "each second", counting.pieces_rebuilt == 7)
+counting.sock.close()
+rising, _checked = planner(6)                 # screen and camera
+steps_at, camera_at = [], []
+for n in range(8):
+    rising.their_media = dict(
+        their_state, pieces=(500 * (n + 1), 0),
+        shows={"v": (1280, 720), "s": (1920, 1080)})
+    before = rising._vcamera
+    rising._adapt_video(100.0 + n)
+    steps_at.append(rising._sstep)
+    if rising._vcamera != before:
+        camera_at.append(100 + n)
+check("a share rising is checked each second (their counts come each "
+      "second): from SCREEN_START to its top in 4 s, not 8; then every two "
+      "seconds again; the camera every two seconds throughout",
+      steps_at == [4, 3, 2, 1, 0, 0, 0, 0] and
+      camera_at == [100, 102, 104, 106] and rising._vadapted == 106.0,
+      (steps_at, camera_at, rising._vadapted))
+rising.sock.close()
+made, stream, keys, lost_on_way, sending_engine = engines_with_loss(
+    True, parity=lambda: 3)
+check(f"engine to engine with parity: of {made} pictures the way lost a "
+      f"piece of {lost_on_way}; each rebuilt, none sent again, every "
+      f"picture whole, no key frame asked for",
+      stream is not None and stream.repair and stream.lost == 0 and
+      stream.whole >= made - 2 and keys == 0 and lost_on_way > 0 and
+      stream.counts.rebuilt >= lost_on_way - 1 and
+      sending_engine.pieces_resent <= 1 and
+      sending_engine.pieces_parity >= made - 2,
+      (made, stream and (stream.whole, stream.lost, stream.counts.rebuilt),
+       keys, sending_engine.pieces_resent, sending_engine.pieces_parity))
+
+print("\n22.0 (G): a narrow way")
+
+
+def way():
+    """A call's engine sharing its screen (1,440 lines, 30 a second) with
+    a peer that repairs, the way's own round trip 130 ms, its checks made
+    by hand: check(at, known, missed, sent, rtt): their counts grown by
+    `known` and `missed`, `sent` kbit/s of the screen since the last, the
+    round trip now `rtt` ms; the screen's planned kbit/s after it."""
+    events = []
+    engine = M.CallEngine(os.urandom(16).hex(), os.urandom(8), 0, None, "",
+                          on_event=lambda k, v: events.append((k, v)))
+    engine.path, engine.media = "direct", {"flags": 4, "shows": {}}
+    engine.screen_ask = (1440, 30)
+    engine._log["rtt"] = [130.0] * 10          # pings before the pictures
+    seen = {"known": 0, "missed": 0, "at": None}
+
+    def check(at, known=500, missed=0, sent=0, rtt=130.0):
+        seen["known"] += known
+        seen["missed"] += missed
+        engine.their_media = dict(
+            their_state, pieces=(seen["known"], seen["missed"]),
+            shows={"v": (0, 0), "s": (2560, 1440)})
+        took = at - (seen["at"] if seen["at"] is not None else at - 1.0)
+        engine._vbytes["s"] += int(sent * 1000 / 8 * took)
+        seen["at"] = at
+        engine.rtt_ms = rtt
+        engine._adapt_video(at)
+        return engine._vkbps.get("s")
+    return engine, check, events
+
+
+steps = M.screen_steps(1440, 30)
+eng, check_at, events = way()
+rise = [check_at(100.0, known=0), check_at(101.0), check_at(102.0, rtt=175),
+        check_at(103.0), check_at(104.0), check_at(105.0), check_at(107.0)]
+check(f"a share rising holds once the round trip stands above its least by "
+      f"RISE_HOLD ({M.RISE_HOLD[0]:.0%} and {M.RISE_HOLD[1]} ms: 175 against "
+      f"130), and does not try the step above for REPAIR_RETRY: on a 3 Mbit/s "
+      f"upload that kept it at {steps[3]} kbit/s, where {steps[2]} broke it",
+      rise == [steps[4], steps[3]] + [steps[3]] * 5 and
+      eng._sbarred[0] == 2 and not eng._srising, rise)
+eng.sock.close()
+eng, check_at, events = way()
+for at in (100.0, 101.0):
+    check_at(at, known=0 if at == 100.0 else 500)
+check_at(102.0, missed=10)                  # 2 %: held, the rise over
+eng._kept["s"].keep(50, 0, 1, b"old", 103.0)
+eng._resend["s"].append(b"waiting")
+check_at(104.0, missed=200, sent=steps[3])
+lossy = (eng._vkbps["s"], [k for k, _v in events[-2:]],
+         eng._kept["s"].again([(50, 0, M.VNACK_ALL)], 104.1, 0.0))
+check(f"a share of 40 % at its least delay: a lossy way, not a narrow one: "
+      f"down to what was carried ({lossy[0]} kbit/s), and still mended (what "
+      f"was kept is sent again when asked for)",
+      lossy[0] < steps[3] and lossy[1][-1] == "video_plan" and
+      lossy[2] == ([b"old"], False), lossy)
+eng.sock.close()
+eng, check_at, events = way()
+for at in (100.0, 101.0):
+    check_at(at, known=0 if at == 100.0 else 500)
+check_at(102.0, missed=10)
+k_lossy = eng._parity_k
+eng._kept["s"].keep(50, 0, 1, b"old", 103.0)
+eng._resend["s"].append(b"waiting")
+events.clear()
+check_at(104.0, missed=100, sent=steps[3], rtt=400.0)
+asked_old = eng._kept["s"].again([(50, 0, M.VNACK_ALL)], 104.1, 0.0)
+check(f"a share of 20 % with the round trip high (400 ms against 130): the "
+      f"way did not carry it. The ceiling down ({eng._vkbps['s']} kbit/s), "
+      f"what was kept and what waited to go again let go, and one key frame "
+      f"made at the new ceiling (after the plan)",
+      [k for k, _v in events] == ["video_plan", "video_key"] and
+      eng._vkbps["s"] < steps[3] and not eng._resend["s"] and
+      asked_old == ([], False), (events, asked_old))
+check(f"...asks for what was let go neither answered nor taken for gone (a "
+      f"key frame each): its picture's turn is over; and no parity while "
+      f"the way is narrow, nor for PARITY_NARROW ({M.PARITY_NARROW}) checks "
+      f"after (it was {k_lossy} at 2 %)",
+      eng._parity_k == 0 and eng._pnarrow == M.PARITY_NARROW and
+      k_lossy == 5, (eng._parity_k, eng._pnarrow, k_lossy))
+events.clear()
+check_at(105.0, missed=100, rtt=400.0)
+settling = list(events)
+check_at(107.0, missed=100, sent=steps[4], rtt=400.0)
+check(f"...for RESTART_SETTLE ({M.RESTART_SETTLE:.0f} s) and two round trips "
+      f"after, what their share and the delay say is still the past's: not "
+      f"taken down again; then it is (and started again)",
+      settling == [] and [k for k, _v in events] == ["video_plan",
+                                                    "video_key"], events)
+sizes = [eng._parity_size(0.02) for _ in range(M.PARITY_NARROW + 1)]
+check(f"...then their share's parity again, PARITY_NARROW checks on: "
+      f"{sizes} at 2 %", sizes == [0] * M.PARITY_NARROW + [5], sizes)
+eng.sock.close()
+eng, check_at, events = way()
+for at in (100.0, 101.0):
+    check_at(at, known=0 if at == 100.0 else 500)
+check_at(102.0, missed=10)
+events.clear()
+check_at(104.0, missed=10, rtt=400.0)
+check("a way whose delay has grown (400 ms against 130), their share 2 %: "
+      "narrow too, no parity; a step down, but not started again (that "
+      "takes a share at REPAIR_DOWN or more: what was sent not carried)",
+      eng._parity_k == 0 and [k for k, _v in events] == ["video_plan"] and
+      eng._vkbps["s"] < steps[3], (eng._parity_k, events))
+eng.sock.close()
+cam, checked = planner(2)
+cam._log["rtt"] = [130.0] * 10
+heard_by, cam_events = cam._on_event, []
+cam._on_event = lambda k, v: (cam_events.append((k, v)), heard_by(k, v))
+checked(known=0)
+checked(missed=20)
+cam._kept["v"].keep(3, 0, 1, b"old", 103.0)
+cam.rtt_ms = 400.0
+del cam_events[:]
+checked(missed=110, sent=1600)
+kinds = [k for k, _v in cam_events if k.startswith("video_")]
+check("a camera too: its rung down for a share of 22 % with the round trip "
+      "high, started again (what was kept let go, one key frame after the "
+      "plan)", kinds == ["video_plan", "video_key"] and
+      cam_events[-1] == ("video_key", "v") and not cam._kept["v"]._pictures,
+      cam_events)
+cam.sock.close()
+eng, check_at, events = way()
+eng._vplanned["s"], eng._sstep = (1440, "h264", 30), len(M.SCREEN_STEPS) - 1
+eng._vkbps["s"], eng._sfps = steps[-1], 30
+check_at(100.0, known=0)
+below = [check_at(102.0, missed=100, sent=steps[-1], rtt=400.0),
+         check_at(103.0, rtt=400.0),          # settling: held
+         check_at(104.0, rtt=400.0)]          # the delay still grown
+below += [check_at(float(at)) for at in range(105, 111)]   # clean
+first = min(int(steps[-1] * M.REPAIR_FILL), int(M.REPAIR_FILL * 0.8 *
+                                                 steps[-1]))
+less, ups = int(first * M.REPAIR_FILL), []
+while int((ups[-1] if ups else less) / M.REPAIR_FILL) < steps[-1]:
+    ups.append(int((ups[-1] if ups else less) / M.REPAIR_FILL))
+want = [first, first, less] + ups + [ups[-1]] * (6 - len(ups))
+check(f"the last step ({steps[-1]} kbit/s) not carried either: the ceiling "
+      f"below it, at what the way carried ({first}); held while what their "
+      f"share and the delay say is the past's; REPAIR_FILL less with the "
+      f"delay still grown after ({less}); then up REPAIR_FILL at each clean "
+      f"check, a second apart, but not onto the last step while the way "
+      f"could not carry it lately (REPAIR_RETRY)", below == want,
+      (below, want))
+eng._sbarred = (eng._sbarred[0], 0.0)              # its REPAIR_RETRY over
+back = check_at(111.0)
+check("...and back on the steps once that is over (the plan as it was: "
+      "within a tenth of the last step's, as any plan is left)",
+      eng._sbelow is None and abs(back - steps[-1]) <= steps[-1] // 10,
+      back)
+eng.sock.close()
+least = way()
+least[0]._vplanned["s"], least[0]._sstep = (1440, "h264", 30), \
+    len(M.SCREEN_STEPS) - 1
+least[0]._vkbps["s"], least[0]._sfps = steps[-1], 30
+least[1](100.0, known=0)
+floor = [least[1](100.0 + 2 * n, missed=400, sent=200, rtt=400.0)
+         for n in range(1, 8)]
+check(f"...never below SCREEN_LEAST ({M.SCREEN_LEAST} kbit/s)",
+      min(floor) == M.SCREEN_LEAST, floor)
+least[0].sock.close()
+end = HELD(repair=True)
+for n in range(5):
+    end.gather(n, 0, 1, 1, KEY if n == 0 else 0, b"p%d" % n, t0 + n / 30)
+end.told(6, t0 + 1.0)                    # picture 5 lost whole, then still
+too_soon = end.asks(t0 + 1.01, 0.1)
+asked = end.asks(t0 + 1.0 + HELD.TAIL, 0.1)
+mended = end.gather(5, 0, 1, 1, 0, b"p5", t0 + 1.2)
+check("the stream's end told (PKT_MEDIA: pictures sent): the last picture "
+      "lost whole before the screen went still is asked for whole once the "
+      "word is TAIL old (it went after them), and mended",
+      too_soon == [] and asked == [(5, 0, M.VNACK_ALL)] and
+      mended == [(1, False, b"p5")], (too_soon, asked, mended))
+end.told(3, t0 + 2.0)                    # its sender begun again
+end.told(6, t0 + 2.0)                    # what was heard
+end.told(500, t0 + 2.0)                  # far past: another numbering's
+check(f"...told of numbers begun again (below what was heard, or more than "
+      f"HOLD_MOST ({HELD.HOLD_MOST}) past it: another numbering's), or of "
+      f"what was heard: nothing", not end._open and end.done == 5 and
+      not end.wants_key and end.asks(t0 + 3.0, 0.1) == [] and
+      end._told is None, (end._open, end.done, end._told))
+plain_end = HELD()
+plain_end.put(0, 0, 1, 1, KEY, b"p", t0)
+plain_end.told(9, t0 + 1.0)
+check("...a stream that does not repair is told nothing",
+      not plain_end._open and plain_end.done == 0)
+told_to = []
+tellee = M.CallEngine(os.urandom(16).hex(), os.urandom(8), 0, None, "",
+                      on_event=lambda k, v: None)
+tellee.video = types.SimpleNamespace(
+    told=lambda who, track, count: told_to.append((track, count)),
+    repair_for=lambda who, ask: None, rtt=0.0)
+media_22 = M._CALL_MEDIA.pack(4 | 128, 1, 0, 0, 0, 0, 5, 1) + \
+    M._CALL_MEDIA_PIECES.pack(900, 12)
+tellee._heard_media(M._CALL_MEDIA.pack(4, 1, 0, 0, 0, 0, 5, 1) +
+                    M._CALL_MEDIA_PIECES.pack(0, 0) +
+                    M._CALL_MEDIA_TOLD.pack(3, 4))
+before_g = list(told_to)
+tellee._heard_media(media_22)
+t_era = list(told_to)
+tellee._heard_media(media_22 + M._CALL_MEDIA_TOLD.pack(7, 42))
+check("an app before G tells nothing (its PKT_MEDIA ends after the pieces' "
+      "counts), one that does not repair is not listened to; a 22.0 app's "
+      "pictures sent go to the receiver, track by track",
+      before_g == [] and t_era == [] and told_to == [("v", 7), ("s", 42)],
+      told_to)
+tellee.sock.close()
+sender.their_media = dict(their_state)
+for i in range(2):
+    emit(0, 0, M._VIDEO_PIECE.pack(1, 0, 60, i, 2) + b"x")
+emit(0, M.VIDEO_PARITY, M._VIDEO_PIECE.pack(1, M.VIDEO_PARITY, 61, 0, 2) +
+     M._PARITY_HEAD.pack(1, 1) + bytes(1000))
+check("...and this side tells how many it sent: a picture counted once its "
+      "last piece went (parity is no picture's piece)",
+      sender._vpictures["s"] == 61, sender._vpictures)
+sender.video_emit("s")
+check("...from none again for a new sender of it (its numbers begin again)",
+      sender._vpictures == {"v": 0, "s": 0}, sender._vpictures)
+
+
+class Still(Pictures):
+    """Pictures as Pictures makes them, then none: the screen goes still
+    after `last` of them (at `still_at`)."""
+
+    def __init__(self, last):
+        super().__init__()
+        self.last, self.still_at = last, None
+
+    def poll(self, timeout):
+        if self.made >= self.last:
+            time.sleep(timeout)
+            return []
+        made = super().poll(timeout)
+        if self.made == self.last:
+            self.still_at = time.monotonic()
+        return made
+
+
+def engines_still_end():
+    """A screen shared engine to engine, still after 20 pictures, the way
+    losing the last two whole: (the viewer's stream, pictures made, the
+    pictures lost on the way, the pieces sent again, key frames asked for,
+    seconds from the screen going still to the last picture handed on)."""
+    call_id, call_tag = os.urandom(16).hex(), os.urandom(8)
+    pair, coder, keys = {}, Still(20), []
+
+    def heard(role, kind):
+        if role == 0 and kind == "video_key":      # as CallVideo.ask_key
+            keys.append(kind)
+            coder.ask_key()
+    for role in (0, 1):
+        pair[role] = M.CallEngine(
+            call_id, call_tag, role, None, "", audio_factory=M.CallAudio,
+            on_event=lambda k, v, r=role: heard(r, k))
+        pair[role].set_keys(M.CallKeys(secret, call_id, call_tag,
+                                       caller=role == 0))
+    pair[0].add_candidates(pair[1].candidates())
+    pair[1].add_candidates(pair[0].candidates())
+    viewer = M.VideoReceiver(on_key=lambda *a: pair[1].ask_video_key(a[1]),
+                             decoder=lambda codec: Seen())
+    viewer.show("other", "s", (4, 2), False)
+    lost, taken = set(), viewer.put
+
+    def lossy(who, track, payload):
+        number = M._VIDEO_PIECE.unpack_from(payload)[2]
+        if number >= coder.last - 2 and (number, payload) not in lost:
+            lost.add((number, payload))         # their first sending only
+            return
+        taken(who, track, payload)
+    viewer.put = lossy
+    viewer.start()
+    pair[1].video, pair[1].video_who = viewer, "other"
+    for role in (0, 1):
+        pair[role].start()
+    for _ in range(100):
+        if pair[0].path == "direct" and pair[1].path == "direct":
+            break
+        time.sleep(0.03)
+    pair[0].set_media(True, False, True)
+    pair[1].set_media(True, False, False, shows={"s": (4, 2)})
+    for _ in range(100):
+        if "s" in pair[0]._vkbps and pair[0]._repairing():
+            break
+        time.sleep(0.03)
+    sending = M.VideoSender("s", coder, pair[0].video_emit("s"))
+    sending.start()
+    mended, until = None, time.monotonic() + 3.5
+    while mended is None and time.monotonic() < until:
+        stream = viewer._streams.get(("other", "s", 0))
+        if stream is not None and stream.done == coder.last - 1:
+            mended = time.monotonic() - coder.still_at
+        time.sleep(0.005)
+    sending.stop()
+    stream = viewer._streams.get(("other", "s", 0))
+    for role in (0, 1):
+        pair[role].stop()
+    viewer.stop()
+    return (stream, coder.made, {n for n, _p in lost}, pair[0].pieces_resent,
+            len(keys), mended)
+
+
+stream, made, lost_whole, resent, keys, mended = engines_still_end()
+check(f"engine to engine: a screen still after {made} pictures whose last "
+      f"two ({sorted(lost_whole)}) the way lost whole: told by PKT_MEDIA "
+      f"(each second), asked for and mended "
+      f"{mended if mended is None else round(mended, 2)} s after the screen "
+      f"went still ({resent} pieces sent again), nothing given up, no key "
+      f"frame asked for",
+      stream is not None and stream.repair and stream.done == made - 1 and
+      stream.lost == 0 and resent >= 6 and lost_whole == {18, 19} and
+      keys == 0 and mended is not None and mended < 1.2,
+      (made, stream and (stream.done, stream.whole, stream.lost),
+       lost_whole, resent, keys, mended))
+
+print("\n22.0: a share stopped while a picture is coded is no fault of its "
+      "coder")
+# close() puts the coders away while the sending thread may be inside one:
+# the picture then fails to code. It was logged as a fault at every
+# session's end, and a chip's coder was marked as failing for the run.
+ended = M.FfmpegVideoCoder(source)
+ended.capture.stop()
+
+
+class EachTime:
+    """A capture with a new picture whenever asked: the check does not wait
+    on the test picture's own pace (a slow runner gave it none in time)."""
+    error, gave = "", None
+
+    def __init__(self):
+        self.serial = 0
+        self.frame = M._pyav().VideoFrame(1280, 720, "yuv420p")
+
+    def next_frame(self, after, timeout):
+        self.serial += 1
+        return self.serial, self.frame
+
+    def stop(self):
+        pass
+
+
+ended.capture = EachTime()
+ended.set_plan([(0, 360, 30, 500)], "h264")
+for _try in range(50):
+    if ended.poll(0.2):
+        break
+    time.sleep(1 / 30)
+real = ended._coders[0][0]
+
+
+class PutAway:
+    """A chip's coder as close() leaves it under a poll."""
+    name, size, codec, fps = "check_nvenc", real.size, real.codec, real.fps
+    kbps, preset, cost = real.kbps, 0, 0.0
+
+    def set_kbps(self, kbps):
+        pass
+
+    def encode(self, frame, key):
+        ended._closed = True                    # close() came meanwhile
+        raise AttributeError("'NoneType' object has no attribute 'encode'")
+
+    def close(self):
+        pass
+
+
+ended._coders[0][0] = PutAway()
+said, warn = [], M.log.warning
+M.log.warning = lambda *a, **k: said.append(a)
+try:
+    for _try in range(50):
+        got = ended.poll(0.2)
+        if ended._closed:
+            break
+        time.sleep(1 / 30)                 # the next picture's turn
+finally:
+    M.log.warning = warn
+check("nothing is logged as a coding fault, nothing sent, and the chip's "
+      "coder is not marked as failing",
+      ended._closed and got == [] and not said and
+      "check_nvenc" not in M._VIDEO_CAN.get("bad", set()),
+      (ended._closed, got, said, M._VIDEO_CAN.get("bad")))
+M._VIDEO_CAN.get("bad", set()).discard("check_nvenc")
+real.close()
+ended.close()
 
 finish()

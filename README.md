@@ -22,13 +22,13 @@ same key (see [Release signing](#release-signing)).
 
 Every push to the default branch is tested and built, and each new version is
 published to a GitHub Release, whose files never change afterwards. Open the
-**Releases** page (or the **`v21.2.2`** tag) and take:
+**Releases** page (or the **`v22.0.0`** tag) and take:
 
 | Asset | For |
 | --- | --- |
-| `Ferritext-21.2.2.apk` | Android 5.0+ — sideload it via *Install unknown apps*, or `adb install -r`. Calls need Android 6 or later |
-| `Ferritext-21.2.2-windows.exe` | Windows 10 and 11 (64-bit) — the same app in one file, with nothing to install. Windows may say that it does not know the publisher: choose *More info*, then *Run anyway*. |
-| `Ferritext-21.2.2-desktop.py` | Windows / macOS / Linux — one file with its fonts and icons inside. Run it with Python 3.11+ after `pip install kivy requests websocket-client cryptography qrcode pillow`. |
+| `Ferritext-22.0.0.apk` | Android 5.0+ — sideload it via *Install unknown apps*, or `adb install -r`. Calls need Android 6 or later |
+| `Ferritext-22.0.0-windows.exe` | Windows 10 and 11 (64-bit) — the same app in one file, with nothing to install. Windows may say that it does not know the publisher: choose *More info*, then *Run anyway*. |
+| `Ferritext-22.0.0-desktop.py` | Windows / macOS / Linux — one file with its fonts and icons inside. Run it with Python 3.11+ after `pip install kivy requests websocket-client cryptography qrcode pillow`. |
 
 Each Actions run keeps them for a week too: the APK and the desktop file as
 the **`ferritext-release`** artifact, the executable as
@@ -57,12 +57,98 @@ QR code of the page's address, and the steps to install the app and keep
 it running.
 
 ```bash
-python3 tools/download_page.py Ferritext-21.2.2.apk site/ \
+python3 tools/download_page.py Ferritext-22.0.0.apk site/ \
     --url https://your.host/ferritext/        # then serve site/ there
 ```
 
 Relay 12.2.1 and later can serve the page too, at `/download/` on the
 relay's own address: whoever can reach the relay can reach it.
+
+## What's in 22.0.0
+
+The release to stand on before Ferritecoin comes in: a remote session's
+picture holds over a poor connection, a session says what happened to it,
+and the builds agreed in November are in. It works with 21.x either way,
+on the relay as it is deployed (13.7.0).
+
+**Remote access**
+
+- **A lost packet no longer costs the picture.** A picture of a 1440p
+  screen is up to 190 packets, and until now one of them lost on the way
+  lost the picture: the next had to be a whole new one, as large, and at
+  1 % loss that one was itself lost 7 times in 10. Now the side that
+  misses packets asks for exactly those, and the computer, which keeps
+  what it sent for two seconds, sends them again; while the way is losing
+  packets each picture also carries a few spare ones, from which a lost
+  one is rebuilt at once with nothing asked. Measured through a home
+  connection (10 Mbit/s up, 130 ms there and back), a moving 1440p
+  desktop, 25 seconds each:
+
+  | Packets lost | 21.2.2: pictures a second, longest freeze, whole pictures asked again | 22.0.0 |
+  | --- | --- | --- |
+  | 0.2 % | 26.7, 0.82 s, 17 | 29.8, 0.21 s, none |
+  | 1 % | 16.4, 2.97 s, 38 | 29.2, 0.41 s, none |
+  | 3 % | 3.2, 3.42 s, 49 | 25.7, 0.64 s, none |
+  | 1 %, 305 ms there and back | 14.6, 4.80 s, 35 | 27.7, 0.41 s, none |
+
+- **A slow upload.** A shared screen starts small and climbs while the
+  way carries it, holds when the delay begins to rise, and where the way
+  does not carry what was sent it is sent less and started again, not
+  mended. The first picture comes in 2.3 s over a 3 Mbit/s upload and
+  2.8 s over 1 Mbit/s (21.2.2: 8.0 and 12.9 s), and then 30 a second.
+- **A session says what happened to it.** *Keys › Connection* shows the
+  way, its delay, the picture's size and rate, what is being sent and how
+  much had to be asked for again; *Copy details* puts the session's lines
+  and counts on the clipboard for a report (no names, addresses or keys in
+  it). Both computers' logs say when the first picture came, when the way
+  or the rate changed, and how the session went; a session with no
+  picture after 12 seconds says what it does know. The computer's list of
+  its last sessions keeps each one's summary.
+- **A still screen costs little.** After every change the screen was sent
+  on for a whole second at the full rate, and a clock or a blinking caret
+  changes each second: 30 pictures a second of nothing. Now that stops
+  once the picture is as sharp as it gets, a screen long still is looked
+  at ten times a second (and at once again when you do something), and
+  comparing two pictures of the screen takes a fifth of the time. A
+  session with a clock showing: the computer 110 % of a processor to 37 %,
+  the side controlling it 86 % to 25 %.
+- **Their screen's own size, up to 4K** (*Picture size*, on a computer):
+  a 4K screen is no longer scaled down to 1440 lines. Auto stays 1440. A
+  computer with four processors shares 4K sharp, at 17 to 26 pictures a
+  second while it moves.
+- **Large pictures drawn by the graphics chip**: from 1440 lines up, a
+  picture shown near its own size goes to the screen as the decoder made
+  it and the chip colours it: half the work (10.4 to 5.7 ms a picture at
+  1440p, 26.5 to 11.4 at 4K). Only where the chip has first drawn a test
+  picture right, and never one that draws in software.
+- **A curtain while used from afar** (Windows 10 version 2004 and later;
+  off unless turned on in Settings › Remote access): the computer's own
+  screen says only who is using it and since when, and its keyboard and
+  mouse do nothing, while the session sees and uses it as ever.
+  Ctrl+Alt+Del there takes the curtain down. With the service, *Lock when
+  the session ends* leaves the computer locked on its desk.
+- **Caps Lock on a locked screen**: a password typed from afar comes out
+  right whichever way Caps Lock stands at that computer.
+- **A click or key lost on the way** is sent again after 20 ms, not 100.
+- **A graphics chip's coder** was put aside for the rest of the run each
+  time a session ended while a picture was being coded.
+
+**Phones**
+
+- **A scanner inside the app** (Android 6 and later): *Scan their code*
+  and *Scan a key's code* show the camera's picture with a square to aim
+  at, and read the code as soon as it is seen. Android 5 keeps the
+  step-by-step way.
+- **Video on a slow phone**: a decoder still busy lost the picture it was
+  handed, and every one after it until a whole new one came; it is now
+  handed that picture again a few milliseconds later.
+
+**Everywhere**
+
+- **An open chat draws two fifths less**: the closed emoji panel's 94
+  keys were drawn, unseen, in every frame (14.1 to 8.6 ms a frame).
+- **Receiving that stopped on a busy computer**: a wait that overran
+  ended the thread that receives, until the app started another.
 
 ## What's in 21.2.2
 

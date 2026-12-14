@@ -138,7 +138,9 @@ SCREENS = ("chats", "chats_pressed", "menu", "chat", "call_refused", "chat_info"
            # pointer drawn here over their zoomed picture; the call while
            # no picture of their screen has come; the steps before a
            # phone's camera app opens to scan a code
-           "remote_trackpad", "remote_waiting", "scan_steps")
+           "remote_trackpad", "remote_waiting", "scan_steps",
+           # 22.0: a code scanned inside the app (SCAN31)
+           "scan_inside")
 
 parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
 parser.add_argument("client", help="the main.py to capture")
@@ -1388,17 +1390,64 @@ def remote_trackpad(picture: bool = True):
 def scan_steps():
     """21.1: Verify sam › Scan their code, on a phone: what to do, step by
     step, before its camera app opens (before 21.1: the camera at once,
-    which here does nothing)."""
+    which here does nothing). 22.0: on Android 5 alone."""
     verify_sheet()
     sheet = next((v for v in Window.children if isinstance(v, M.Sheet)),
                  None)
     if sheet is None or not hasattr(M, "ScanStepsSheet"):
         return
-    M.IS_ANDROID = True
+    M.IS_ANDROID, M._SDK[:] = True, [21]
     try:
         sheet._scan()
     finally:
-        M.IS_ANDROID = False
+        M.IS_ANDROID, M._SDK[:] = False, []
+
+
+class ScanCamera:
+    """22.0: the scanner's camera, a stand-in: sam's code on a desk, as
+    VideoCall.preview gives the back camera's picture (480 x 852)."""
+    error = ""
+
+    def __init__(self):
+        code = M.qrcode.QRCode(box_size=5, border=2)
+        code.add_data(M.json.dumps(
+            {"v": 2, "app": M.WIRE_APP_TAG, "username": "sam",
+             "address": sam, "public_key": pubs[sam]},
+            separators=(",", ":")))
+        code.make(fit=True)
+        drawn = code.make_image(fill_color="#1B1915",
+                                back_color="#FFFFF8").convert("RGB")
+        desk = Image.new("RGB", (480, 852), (128, 112, 96))
+        desk.paste(drawn, ((480 - drawn.width) // 2,
+                           (852 - drawn.height) // 2 + 12))
+        self.rows = desk.convert("RGBA").tobytes()
+
+    def preview(self, box):
+        return (1, self.rows, 480, 852, "rgba")
+
+    def close(self):
+        pass
+
+
+def scan_inside():
+    """22.0 (SCAN31): Verify sam › Scan their code, on a phone from
+    Android 6: the scanner inside the app, what the camera sees (a
+    stand-in) with the square to aim at (before 22.0: the steps)."""
+    close_sheets()
+    verify_sheet()
+    sheet = next((v for v in Window.children if isinstance(v, M.Sheet)),
+                 None)
+    if sheet is None or not hasattr(M, "CodeScanSheet"):
+        return
+    # Kept for the rest of the run: the scanner reads while it is shown.
+    M.android_scan_camera = ScanCamera
+    M.android_has_permission = lambda permission: True
+    M.read_qr_luminance = lambda *_a: None
+    M.IS_ANDROID, M._SDK[:] = True, [30]
+    try:
+        sheet._scan()
+    finally:
+        M.IS_ANDROID, M._SDK[:] = False, []
 
 
 def remote_computers():
@@ -2550,6 +2599,8 @@ STEPS = [
     (lambda: remote_trackpad(picture=False), 1.0, "remote_waiting"),
     (video_call_end, 0.4, None),
     (scan_steps, 0.8, "scan_steps"),
+    (close_sheets, 0.3, None),
+    (scan_inside, 0.8, "scan_inside"),
     (close_sheets, 0.3, None),
 ]
 assert [s for *_, s in STEPS if s] == list(SCREENS)

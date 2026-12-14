@@ -427,6 +427,15 @@ DESK_PERSON, DESK_LOCKED, DESK_PROMPT, DESK_SAVER, DESK_UNSEEN = range(5)
 #: The rights the helper opens the desktop in front with (all of a
 #: desktop's own: reading it, its windows, journal playback for input).
 DESK_RIGHTS = 0x01FF
+#: 22.0 (CAPS32): how long after it last put anything in (a key, a button,
+#: the pointer) the helper waits before it reads Caps Lock again
+#: (_DeskInput.caps_lock). The read joins the input of the window in front
+#: for a moment, and that sets the keys that window holds afresh from the
+#: keyboard's: done while it still reads keys the helper sent (Shift held
+#: for a capital), it would read them wrongly. A window takes a key in
+#: milliseconds; half a second is long past it. In between, the helper
+#: counts the session's own Caps Lock presses.
+DESK_CAPS_QUIET = 0.5
 #: The service's settings, which only an administrator may change
 #: (HKEY_LOCAL_MACHINE): its version, and whether a session may answer a
 #: permission prompt (off unless turned on: a program run by the person
@@ -468,6 +477,7 @@ def _desk_dlls():
             (k, "OpenProcess", H, (D, B, D)),
             (k, "GetCurrentProcess", H, ()),
             (k, "GetCurrentProcessId", D, ()),
+            (k, "GetCurrentThreadId", D, ()),
             (k, "ProcessIdToSessionId", B, (D, PD)),
             (k, "WTSGetActiveConsoleSessionId", D, ()),
             (k, "CloseHandle", B, (H,)),
@@ -494,6 +504,8 @@ def _desk_dlls():
             (u, "GetClassNameW", I, (H, w.LPWSTR, I)),
             (u, "GetWindowThreadProcessId", D, (H, P)),
             (u, "GetKeyboardLayout", H, (D,)),
+            (u, "AttachThreadInput", B, (D, D, B)),
+            (u, "GetKeyState", ctypes.c_short, (I,)),
             (u, "VkKeyScanExW", ctypes.c_short, (w.WCHAR, H)),
             (u, "MapVirtualKeyExW", U, (U, U, H)),
             (u, "SetThreadDesktop", B, (H,)),
@@ -1051,6 +1063,14 @@ def _desk_screen(pipe, client_pid: int, shared: _DeskShared) -> None:
         grab.close()
 
 
+def has_cases(char: str) -> bool:
+    """22.0 (CAPS32): a letter with an upper and a lower case of one
+    character each ('a', 'É', 'ж'), whose case Caps Lock turns over on a
+    keyboard; not '1', '中', nor 'ß' (its capital is two letters)."""
+    return char.upper() != char.lower() and \
+        len(char.upper()) == len(char.lower()) == 1
+
+
 class _DeskInput:
     """The pointer and keys put in on the desktop Windows shows, from a
     process that runs as SYSTEM there: no window refuses them (one run as
@@ -1086,12 +1106,24 @@ class _DeskInput:
             _fields_ = [("type", wintypes.DWORD), ("u", _UNION)]
         self._ct, self._INPUT, self._UNION = ctypes, INPUT, _UNION
         self._MOUSE, self._KEYS = MOUSEINPUT, KEYBDINPUT
+        # 22.0 (CAPS32): when this helper last put anything in; Caps Lock as
+        # it last read it (None: not yet), and whether it holds it down (a
+        # key held repeats its press, which turns nothing over); the Shift
+        # the session holds here, (virtual key, scan code) or None; whether
+        # the log said once that Caps Lock could not be read.
+        self._sent_at = 0.0
+        self._caps: Optional[bool] = None
+        self._caps_down = False
+        self._shift: Optional[tuple] = None
+        self._caps_told = False
 
     def _send(self, *inputs) -> int:
         """How many Windows took (0: refused)."""
         array = (self._INPUT * len(inputs))(*inputs)
-        return _desk_dlls()[1].SendInput(len(inputs), array,
+        took = _desk_dlls()[1].SendInput(len(inputs), array,
                                          self._ct.sizeof(self._INPUT))
+        self._sent_at = time.monotonic()
+        return took
 
     def _mouse(self, flags: int, x: int = 0, y: int = 0, data: int = 0):
         return self._INPUT(type=0, u=self._UNION(mi=self._MOUSE(
@@ -1101,26 +1133,73 @@ class _DeskInput:
         return self._INPUT(type=1, u=self._UNION(ki=self._KEYS(
             wVk=vk, wScan=scan, dwFlags=flags)))
 
+    def caps_lock(self, thread: int) -> bool:
+        """22.0 (CAPS32): whether Caps Lock is on for the window in front,
+        whose thread is `thread`. Windows keeps it with each window's input:
+        this thread joins that input to read it, and leaves it at once
+        (AttachThreadInput). Read again only once DESK_CAPS_QUIET has passed
+        since this helper last put anything in (waited for, the first
+        time); in between, what was read, turned over by each Caps Lock
+        press of the session's (do). Off where it cannot be read (no window
+        in front, or Windows refuses): as before 22.0."""
+        wait = DESK_CAPS_QUIET - (time.monotonic() - self._sent_at)
+        if self._caps is not None and wait > 0:
+            return self._caps
+        if wait > 0:
+            time.sleep(wait)
+        k, u = _desk_dlls()[:2]
+        mine = k.GetCurrentThreadId()
+        tried = bool(thread) and thread != mine
+        joined = tried and bool(u.AttachThreadInput(mine, thread, True))
+        try:
+            self._caps = bool(u.GetKeyState(0x14) & 1) \
+                if joined or thread == mine else False        # VK_CAPITAL
+        finally:
+            if joined:
+                u.AttachThreadInput(mine, thread, False)
+        if tried and not joined and not self._caps_told:
+            self._caps_told = True
+            _desk_log(f"helper: Caps Lock could not be read "
+                      f"({self._ct.get_last_error()}): taken as off")
+        return self._caps
+
     def typed(self, unit: int) -> list:
         """21.0: a character as the keys that make it on the keyboard layout
         of the window in front, Shift, Ctrl and Alt with it: the lock
         screen's password box takes keys, where a person's own programs
-        also take the character itself (VK_PACKET). [] if none makes it."""
+        also take the character itself (VK_PACKET). [] if none makes it.
+        22.0 (CAPS32): Caps Lock turns a letter's case over as Shift does,
+        so while it is on there (caps_lock) a letter with an upper and a
+        lower case has its Shift turned over: "a" is Shift and A, "A" is A
+        alone. And Shift is as the character needs it, whatever the session
+        holds: a capital typed on a controlling computer comes with its
+        Shift held here, which is let go around a key that must not have
+        it, and not pressed again for one that must."""
         if 0xD800 <= unit <= 0xDFFF:                      # half of a pair
             return []
         u = _desk_dlls()[1]
-        layout = u.GetKeyboardLayout(u.GetWindowThreadProcessId(
-            u.GetForegroundWindow(), None))
-        code = u.VkKeyScanExW(chr(unit), layout)
+        thread = u.GetWindowThreadProcessId(u.GetForegroundWindow(), None)
+        layout = u.GetKeyboardLayout(thread)
+        char = chr(unit)
+        code = u.VkKeyScanExW(char, layout)
         if code == -1 or code & 0xF800:     # no key; or Hankaku and others
             return []
         vk, shifts = code & 0xFF, code >> 8
+        if has_cases(char) and self.caps_lock(thread):
+            shifts ^= 1
         held = [(vk_, scan) for bit, vk_, scan in (
-            (1, 0x10, 0x2A), (2, 0x11, 0x1D), (4, 0x12, 0x38)) if shifts & bit]
+            (2, 0x11, 0x1D), (4, 0x12, 0x38)) if shifts & bit]
+        before = [self._key(m, s, 0) for m, s in held]
+        after = [self._key(m, s, 0x0002) for m, s in reversed(held)]
+        if shifts & 1 and self._shift is None:
+            before.insert(0, self._key(0x10, 0x2A, 0))
+            after.append(self._key(0x10, 0x2A, 0x0002))
+        elif not shifts & 1 and self._shift is not None:
+            before.insert(0, self._key(*self._shift, 0x0002))
+            after.append(self._key(*self._shift, 0))
         scan = u.MapVirtualKeyExW(vk, 0, layout)      # MAPVK_VK_TO_VSC
-        return [self._key(m, s, 0) for m, s in held] + [
-            self._key(vk, scan, 0), self._key(vk, scan, 0x0002)] + [
-            self._key(m, s, 0x0002) for m, s in reversed(held)]
+        return before + [self._key(vk, scan, 0),
+                         self._key(vk, scan, 0x0002)] + after
 
     def do(self, kind: int, flag: int, a: int, b: int, c: int,
            as_keys: bool = False) -> int:
@@ -1142,8 +1221,18 @@ class _DeskInput:
                 ([self._mouse(0x1000, data=b)] if b else [])
             return self._send(*events) if events else -1
         if kind == DESK_KEY and 1 <= a <= 254 and 0 <= b <= 255:
-            return self._send(self._key(a, b, (0x0001 if flag & 2 else 0) |
-                                        (0 if flag & 1 else 0x0002)))
+            down = bool(flag & 1)
+            took = self._send(self._key(a, b, (0x0001 if flag & 2 else 0) |
+                                        (0 if down else 0x0002)))
+            # 22.0 (CAPS32): what the session holds here, for typed(): its
+            # Shift, and Caps Lock, which a press turns over.
+            if took and a in (0x10, 0xA0, 0xA1):
+                self._shift = (a, b) if down else None
+            if took and a == 0x14:
+                if down and not self._caps_down and self._caps is not None:
+                    self._caps = not self._caps
+                self._caps_down = down
+            return took
         if kind == DESK_UNIT and 1 <= a <= 0xFFFF:
             keys = self.typed(a) if as_keys else []
             if keys:                     # pressed and let go at its press
@@ -1694,11 +1783,12 @@ from kivy.core.clipboard import Clipboard
 from kivy.core.text import Label as CoreLabel, LabelBase
 from kivy.core.text.markup import MarkupLabel
 from kivy.core.window import Window
-from kivy.graphics import Canvas, ClearBuffers, ClearColor, Color, Ellipse, \
-    Fbo, InstructionGroup, Line, Mesh, PopMatrix, PushMatrix, Rectangle, \
-    RoundedRectangle, Scale, SmoothEllipse, SmoothLine, \
+from kivy.graphics import Callback, Canvas, ClearBuffers, ClearColor, \
+    Color, Ellipse, Fbo, InstructionGroup, Line, Mesh, PopMatrix, PushMatrix, \
+    Rectangle, RoundedRectangle, Scale, SmoothEllipse, SmoothLine, \
     SmoothRoundedRectangle, StencilPop, StencilPush, StencilUnUse, \
     StencilUse, Translate, Triangle
+from kivy.graphics.opengl import GL_RENDERER, glGetString
 from kivy.graphics.texture import Texture
 from kivy.metrics import Metrics, dp, sp
 from kivy.properties import ColorProperty, NumericProperty
@@ -2506,7 +2596,7 @@ REQUIRE_TLS = _os.environ.get("FEXT_REQUIRE_TLS", "") not in ("", "0", "false")
 
 APP_NAME = "Ferritext"
 #: Must equal `version` in buildozer.spec — CI refuses to build if not.
-APP_VERSION = "21.2.2"
+APP_VERSION = "22.0.0"
 
 # The identity/QR payload keeps carrying the ORIGINAL tag. It is wire data
 # that older clients already produce and consume, so renaming the app must
@@ -5630,6 +5720,63 @@ def can_read_qr() -> bool:
         return True
     import importlib.util as iu
     return any(iu.find_spec(m) is not None for m in ("cv2", "pyzbar"))
+
+
+# ---- 22.0 (SCAN31): a code read in the camera's own pictures ----------------
+# On a phone from Android 6 a code is scanned inside the app (CodeScanSheet):
+# the back camera's picture comes to Python as a call's own tile's does
+# (VideoCall.preview: RGBA rows, the top one first), and is shown with a
+# square to aim at; each third picture, the square goes to ZXing as
+# luminance, as a camera's Y plane holds it (QrReader.readLuminance).
+#: The picture is asked for at SCAN_SIDE pixels each way: the camera's
+#: 1280 x 720, upright on a phone, comes as 480 x 852. A code that fills
+#: the square (SCAN_AIM of that width: 360 pixels) has 5 pixels a module
+#: and more up to version 10, 61 modules with its border (a profile's
+#: code is version 9 or 10, a key's 8); and little crosses from Java
+#: each picture.
+SCAN_SIDE, SCAN_AIM = 480, 0.75
+#: Each third picture is read, on the UI thread: ZXing's few ms five
+#: times a second (VideoCall makes the picture fifteen times a second).
+SCAN_EVERY = 3
+#: The camera opened (VideoCall): the back one, near 1280 x 720 at 30 a
+#: second, VideoCall's own default.
+SCAN_CAMERA = (720, 30)
+#: A camera that gives no picture in this long cannot open here (another
+#: app holds it; Android does not always say so): the steps instead.
+SCAN_NO_PICTURE = 6.0
+
+
+def read_qr_luminance(rows: bytes, width: int,
+                      height: int) -> Optional[str]:
+    """22.0 (SCAN31): the text of the QR code in a picture's luminance
+    (a byte a pixel, a row after another from the top), or None: ZXing on
+    Android (QrReader.readLuminance), on the UI thread as the scanner
+    asks, where Android finds the app's classes. Raises where Java cannot
+    be asked."""
+    autoclass, _ = _jni()
+    text = autoclass("org.fext.qr.QrReader").readLuminance(
+        bytes(rows), int(width), int(height))
+    return str(text) if text else None
+
+
+def middle_square(rows: bytes, width: int, height: int,
+                  share: float = 1.0) -> tuple:
+    """22.0 (SCAN31): the square in the middle of RGBA rows (a camera's
+    picture, its top row first), `share` of their shorter side across:
+    (its RGBA rows, its side)."""
+    side = int(min(width, height) * share)
+    stride, run = width * 4, side * 4
+    start = (height - side) // 2 * stride + (width - side) // 2 * 4
+    return b"".join(rows[at:at + run] for at in range(
+        start, start + side * stride, stride)), side
+
+
+def rgba_luminance(rows: bytes, width: int, height: int) -> bytes:
+    """RGBA rows as luminance, a byte a pixel, as a camera's Y plane holds
+    it: BT.601's weights of red, green and blue (Pillow's "L")."""
+    from PIL import Image
+    return Image.frombytes("RGBA", (width, height), rows).convert(
+        "L").tobytes()
 
 
 # ---- v11: encrypted backup -------------------------------------------------------
@@ -9650,6 +9797,15 @@ PKT_VIDEO, PKT_MEDIA, PKT_VKEY = 0x05, 0x06, 0x07
 #: emoji. Sent three times in half a second, told apart by the serial; an
 #: app before 17.3 ignores it. (A group's goes in each member's state.)
 PKT_REACT = 0x08
+#: 22.0 (T): pieces of a picture asked for again, sealed as every packet
+#: (the relay forwards types below 0x10 unread, as it does PKT_INPUT): the
+#: track's byte, then at most VNACK_MOST entries (_VNACK_ENTRY: the
+#: picture's number, its first piece asked for, how many; VNACK_ALL: every
+#: piece of a picture none of which came). Only an app that says it
+#: repairs (CALL_MEDIA_FLAGS) is asked; one before 22.0 ignores the type.
+PKT_VNACK = 0x0B
+_VNACK_ENTRY = struct.Struct("!IHH")
+VNACK_MOST, VNACK_ALL = 64, 0xFFFF
 PKT_REG, PKT_REG_OK = 0x10, 0x11
 _PKT_HEAD = struct.Struct("!B8sII")           # type, tag, sequence, time (ms)
 #: PKT_MEDIA: flags (microphone 1, camera 2, screen 4, recording 8), the
@@ -9657,12 +9813,28 @@ _PKT_HEAD = struct.Struct("!B8sII")           # type, tag, sequence, time (ms)
 #: camera and screen (w, h; 0 not drawn), and how many of the other's
 #: pictures came whole and were lost.
 _CALL_MEDIA = struct.Struct("!BBHHHHII")
+#: 22.0 (T): ...and after those 18 bytes, the pieces of the other's pictures
+#: this side knows of, and of them those that did not come from their first
+#: sending (asked for again, or never came), each once, since the call
+#: began: the sender's sign of trouble (CallEngine._share). An app before
+#: 22.0 reads the 18 bytes only.
+_CALL_MEDIA_PIECES = struct.Struct("!II")
+#: 22.0 (G): ...and after those, how many pictures this side has sent of
+#: its camera and of its screen (numbered from 0: the next one's number),
+#: so that a receiver that repairs knows of pictures none of which came: a
+#: short loss can take the last before a screen goes still, and nothing
+#: else would tell (VideoAssembler.told). An app before G reads none.
+_CALL_MEDIA_TOLD = struct.Struct("!II")
 CALL_MEDIA_FLAGS = {"mic": 1, "camera": 2, "screen": 4, "recording": 8,
                     # 19.0 (REMOTE): this side asks to control the other's
                     # shared screen; it lets the other control its own; its
                     # shared screen can be controlled (a computer that can
                     # be). Older apps ignore all three.
-                    "control": 16, "lets": 32, "controllable": 64}
+                    "control": 16, "lets": 32, "controllable": 64,
+                    # 22.0 (T): this side sends a picture's pieces again
+                    # when asked (PKT_VNACK), and asks for its own; it asks
+                    # only one that says so. Older apps ignore it.
+                    "repairs": 128}
 VIDEO_CODEC_BITS = {"h264": 1, "hevc": 2, "av1": 4}
 
 # ---- the codec --------------------------------------------------------------
@@ -11083,6 +11255,9 @@ class CallEngine(threading.Thread):
         self._input_sent = self._input_until = 0.0
         self.input_in: Optional[InputIn] = None
         self._input_refused = False
+        # 22.0 (E): called (this thread) once their input was done here:
+        # set by whoever shares this side's screen (its coder's input_came).
+        self.on_input: Optional[Callable[[], None]] = None
         # 19.0.1 (MOBILE191): this side's shared screen's step of
         # SCREEN_STEPS; the most the side controlling it asks for (Data
         # saver; 0: no limit); the least delay lately, ms (_delay_grew).
@@ -11111,6 +11286,57 @@ class CallEngine(threading.Thread):
         self._renew_at = 0.0
         self.level_in = self.level_out = 0
         self.sent = self.received = 0
+        # 22.0 (T): a picture's pieces sent again. `repairs`: this side asks
+        # for its own and answers asks for its pictures (CALL_MEDIA_FLAGS),
+        # until its asks prove unanswered. What it sends is kept by track
+        # (_kept: the senders' threads keep, this thread looks up, a lock
+        # inside); what is asked for waits in _resend for its track's
+        # bucket (this thread's alone). The senders' threads count under
+        # _vlock.
+        self.repairs = True
+        self._kept = {"v": KeptPieces(), "s": KeptPieces()}
+        self._resend = {t: deque(maxlen=VIDEO_MAX_PIECES) for t in "vs"}
+        self._resend_bucket = {t: PieceBucket(VIDEO_BURST * VIDEO_PIECE_BYTES)
+                               for t in "vs"}
+        self._vlock = threading.Lock()
+        self._vbytes = {"v": 0, "s": 0}   # video bytes sent a track, ever
+        self._vparity = 0                 # 22.0 (F): ...of them parity's
+        self._vpictures = {"v": 0, "s": 0}    # 22.0 (G): pictures sent
+        self._sent_base: Optional[tuple] = None   # (when, _vbytes, _vparity)
+        self._sent: dict = {}             # track -> kbit/s sent, last check
+        self._pbase: Optional[tuple] = None   # their (known, missed) before
+        self._asks_at, self._asks = 0.0, 0    # their asks read this second
+        self._gone_at: dict = {}          # track -> a key frame for one gone
+        self._vdown: set = set()          # tracks: a picture too large
+        self._srising = False             # a share up a step each clean check
+        self._sbarred = (-1, 0.0)         # (a step not carried, until when)
+        # 22.0 (F): each picture's parity, a group of _parity_k pieces (0:
+        # none; the senders' threads read it, this thread sets it), and the
+        # checks their share has been under PARITY_OFF, running. The camera
+        # is checked every two seconds (_vcamera) while a share is checked
+        # every second as it rises.
+        self._parity_k = 0
+        self._pclean = PARITY_CLEAN
+        self._psent = 0.0                 # parity / the rest, last check
+        self._vcamera = 0.0
+        # 22.0 (G): checks left without parity after a narrow way; a
+        # screen's ceiling below its last step (kbit/s; None: on the
+        # steps); the tracks a check found the way did not carry, to start
+        # again (_start_again).
+        self._pnarrow = 0
+        self._sbelow: Optional[int] = None
+        self._vrestart: set = set()
+        self._vsettle: dict = {}          # track -> started again, until
+        self._shigh = False               # the delay high at the last check
+        # ...and counted for the session's account (O), since the call
+        # began: pieces sent (parity among them: pieces_parity), sent
+        # again, asked for by this side and come back, and rebuilt from
+        # parity (the receiver's, each second), key frames asked for by
+        # this side and by theirs, and their share lost at the last check.
+        self.pieces_sent = self.pieces_resent = self.pieces_parity = 0
+        self.pieces_asked = self.pieces_back = self.pieces_rebuilt = 0
+        self.keys_asked = self.keys_theirs = 0
+        self.their_loss = 0.0
 
     # ---- from other threads ---------------------------------------------------
     @property
@@ -11249,13 +11475,22 @@ class CallEngine(threading.Thread):
         for path in self._paths(time.monotonic())[:1]:
             self._emit(path, packet)
 
+    #: 22.0 (T): for this long after the last event of this side's control,
+    #: its input packet goes again at each turn of the loop (CALL_FRAME_MS;
+    #: compared with a little less, as the turns are not exact): a click
+    #: whose packet was lost waited 100 ms for the first repeat.
+    INPUT_SOON, INPUT_SOON_EVERY = 0.1, 0.015
+
     def _resend_input(self, now: float) -> None:
-        """The input packet again: ten times a second for a second after
-        the last event (a lost one is made good), twice a second while
+        """The input packet again: every 20 ms for the first tenth of a
+        second after the last event (22.0), ten times a second for the rest
+        of that second (a lost one is made good), twice a second while
         controlling (what is held, so nothing stays held there)."""
         if not (self.controlling or now < self._input_until):
             return
-        due = 0.1 if now < self._input_until else 0.5
+        since = now - (self._input_until - 1.0)        # the last event
+        due = self.INPUT_SOON_EVERY if since < self.INPUT_SOON else \
+            0.1 if now < self._input_until else 0.5
         if now - self._input_sent >= due:
             self._send_input_now()
 
@@ -11274,13 +11509,16 @@ class CallEngine(threading.Thread):
                 return
             self.input_in = InputIn(injector)
         try:
-            self.input_in.take(payload)
+            done = self.input_in.take(payload)
         except Exception as exc:
             if not self._input_refused:
                 self._input_refused = True
                 log.exception("remote: the input could not be done")
                 remote_log(tr("the pointer and keys could not be put in: "
                               "{why}", why=f"{type(exc).__name__}: {exc}"))
+            return
+        if done and self.on_input is not None:
+            self.on_input()
 
     def _stop_input(self) -> None:
         if self.input_in is not None:
@@ -11293,16 +11531,145 @@ class CallEngine(threading.Thread):
 
     def video_emit(self, track: str) -> Callable:
         """What a VideoSender of this side's camera ('v') or screen ('s')
-        sends through: sealed, the most direct way only."""
+        sends through: sealed, the most direct way only. 22.0 (T): with a
+        peer that repairs, each piece sent is kept (KeptPieces), and a
+        picture of more pieces than a receiver takes is refused (False:
+        VideoSender sends none of it) and its ceiling taken a step down.
+        22.0 (F): a parity piece is counted, not kept (it is never asked
+        for). 22.0 (G): a picture whose last piece went is counted
+        (_vpictures: what PKT_MEDIA tells), from none for each sender, whose
+        numbers begin again at 0: an older count told meanwhile would name
+        pictures its new stream never had."""
         code = ROOM_TRACK[track]
+        kept = self._kept[track]
+        with self._vlock:
+            self._vpictures[track] = 0
 
-        def emit(_layer: int, _flags: int, payload: bytes) -> None:
+        def emit(_layer: int, flags: int, payload: bytes) -> Optional[bool]:
+            repairing = self._repairing()
+            _cid, _f, number, index, count = _VIDEO_PIECE.unpack_from(payload)
+            if repairing and count > VIDEO_MAX_PIECES:
+                if index == 0:
+                    self._jobs.put(lambda: self._too_large(track))
+                return False
             keys, now = self.keys, time.monotonic()
             paths = self._paths(now) if keys is not None else []
             if paths:
                 self._emit(paths[0], keys.seal(PKT_VIDEO, bytes([code]) +
                                                payload, self._now_ms()))
+                with self._vlock:
+                    self.pieces_sent += 1
+                    if flags & VIDEO_PARITY:
+                        self.pieces_parity += 1
+                        self._vparity += len(payload)
+                    elif index == count - 1:         # 22.0 (G): its last
+                        self._vpictures[track] = number + 1
+                    self._vbytes[track] += len(payload)
+                if repairing and not flags & VIDEO_PARITY:
+                    kept.keep(number, index, count, payload, now)
+            return None
         return emit
+
+    def video_parity(self, track: str) -> Callable:
+        """22.0 (F): what a VideoSender of this side's `track` asks for each
+        picture (CallVideo.attach): how many pieces a group is for one
+        parity piece; 0 (none) with a peer that does not repair, and on a
+        clean way (_parity_size). Read on the sender's thread."""
+        def size() -> int:
+            return self._parity_k if self._repairing() else 0
+        return size
+
+    def ask_pieces(self, track: str, entries: list) -> None:
+        """22.0 (T): pieces of their pictures asked for again (the
+        VideoReceiver's thread: repair_for): one PKT_VNACK, sealed, the
+        most direct way."""
+        keys = self.keys
+        if keys is not None:
+            packet = keys.seal(PKT_VNACK, pack_vnack(ROOM_TRACK[track],
+                                                     entries), self._now_ms())
+            for path in self._paths(time.monotonic())[:1]:
+                self._emit(path, packet)
+
+    def _asked(self, payload: bytes, now: float) -> None:
+        """22.0 (T): their PKT_VNACK. Each piece asked for that is still
+        kept goes on its track's queue, to be sent again (_send_repairs);
+        one no longer kept makes a key frame instead (as their PKT_VKEY
+        would), twice a second at the most. Read from a peer that repairs
+        alone, REPAIR_ASKS a second at the most."""
+        got = unpack_vnack(payload)
+        track = ROOM_TRACK_NAME.get(got[0]) if got else None
+        if track not in self._kept or not self._repairing():
+            return
+        if now - self._asks_at >= 1.0:
+            self._asks_at, self._asks = now, 0
+        if self._asks >= REPAIR_ASKS:
+            return
+        self._asks += 1
+        payloads, gone = self._kept[track].again(
+            got[1], now, (self.rtt_ms or 0.0) / 2000)   # half a round trip
+        self._resend[track].extend(payloads)
+        if gone and now - self._gone_at.get(track, -1.0) >= 0.5:
+            self._gone_at[track] = now
+            self.keys_theirs += 1
+            self._on_event("video_key", track)
+
+    def _send_repairs(self, now: float) -> None:
+        """22.0 (T): the pieces asked for again, each sealed anew (CallKeys
+        refuses a sequence number seen before), the most direct way,
+        through the track's own bucket: REPAIR_SHARE of its plan,
+        VIDEO_BURST pieces at once. What it has no room for waits for the
+        loop's next turn: this thread never waits (it carries the sound)."""
+        keys = self.keys
+        for track, due in self._resend.items():
+            if not due:
+                continue
+            paths = self._paths(now) if keys is not None else []
+            rate = REPAIR_SHARE * self._vkbps.get(track, 0) * 125   # bytes/s
+            if not paths or rate <= 0:
+                due.clear()
+                continue
+            bucket = self._resend_bucket[track]
+            while due and bucket.ready(len(due[0]), rate, now):
+                payload = due.popleft()
+                self._emit(paths[0], keys.seal(
+                    PKT_VIDEO, bytes([ROOM_TRACK[track]]) + payload,
+                    self._now_ms()))
+                self.pieces_resent += 1
+                with self._vlock:
+                    self._vbytes[track] += len(payload)
+
+    def _repairing(self) -> bool:
+        """22.0 (T): both sides send pieces again and ask for theirs: this
+        side's `repairs`, theirs as their media state says (any thread)."""
+        theirs = self.their_media
+        return self.repairs and bool(theirs and theirs.get("repairs"))
+
+    def _repairs_changed(self) -> None:
+        """22.0 (T): whether both sides repair changed (their media state,
+        or this side's asks proved unanswered): when they no longer do,
+        what was kept and what waited to go again is let go; the receiver
+        is told either way."""
+        if not self._repairing():
+            for track in self._kept:
+                self._kept[track].clear()
+                self._resend[track].clear()
+        self._tell_receiver()
+
+    def _tell_receiver(self) -> None:
+        """22.0 (T): the receiver told whether their pictures are repaired,
+        how to ask (ask_pieces), and the way's round trip."""
+        video = self.video
+        if video is not None:
+            video.repair_for(self.video_who, self.ask_pieces
+                             if self._repairing() else None)
+            video.rtt = (self.rtt_ms or 0.0) / 1000
+
+    def _too_large(self, track: str) -> None:
+        """22.0 (T): a picture of `track` was refused, more pieces than a
+        receiver takes: its ceiling a step down at once (the next check is
+        now: _rung_repaired, _step_repaired)."""
+        self._vdown.add(track)
+        self._vadapted = self._vcamera = 0.0
 
     def react(self, emoji: str) -> None:
         """17.3 (REACT1): this side's reaction, to the other side: sealed
@@ -11338,6 +11705,7 @@ class CallEngine(threading.Thread):
     def ask_video_key(self, track: str) -> None:
         keys = self.keys
         if keys is not None:
+            self.keys_asked += 1                       # 22.0: counted
             packet = keys.seal(PKT_VKEY, bytes([ROOM_TRACK[track]]),
                                self._now_ms())
             for path in self._paths(time.monotonic())[:1]:
@@ -11347,15 +11715,33 @@ class CallEngine(threading.Thread):
         if now - self._media_at < 1.0:
             return
         self._media_at = now
+        # 22.0 (T): this side's asks proved unanswered (REPAIR_PROOF): it no
+        # longer says it repairs, so neither side asks or keeps from now.
+        video = self.video
+        if self.repairs and video is not None and \
+                self.video_who in video.unrepaired:
+            self.repairs = False
+            self._repairs_changed()
+        else:
+            self._tell_receiver()
+        counts = video.pieces(self.video_who) if video is not None else \
+            PieceCounts()
+        self.pieces_asked, self.pieces_back = counts.asked, counts.back
+        self.pieces_rebuilt = counts.rebuilt                    # 22.0 (F)
         shows = self.media["shows"]
         (vw, vh), (sw, sh) = shows.get("v", (0, 0)), shows.get("s", (0, 0))
         whole, lost = self.video.lost() if self.video is not None else (0, 0)
         bits = sum(VIDEO_CODEC_BITS[c] for c in video_decoders())
+        repairs = CALL_MEDIA_FLAGS["repairs"] if self.repairs else 0
+        with self._vlock:
+            sent = (self._vpictures["v"], self._vpictures["s"])   # 22.0 (G)
         self._send(PKT_MEDIA, _CALL_MEDIA.pack(
-            self.media["flags"] | self._control_bits, bits,
+            self.media["flags"] | self._control_bits | repairs, bits,
             *(min(0xFFFF, int(n)) for n in
                                          (vw, vh, sw, sh)),
-            whole & 0xFFFFFFFF, lost & 0xFFFFFFFF))
+            whole & 0xFFFFFFFF, lost & 0xFFFFFFFF) + _CALL_MEDIA_PIECES.pack(
+                counts.known & 0xFFFFFFFF, counts.missed & 0xFFFFFFFF) +
+            _CALL_MEDIA_TOLD.pack(*(n & 0xFFFFFFFF for n in sent)))
 
     def _heard_media(self, payload: bytes) -> None:
         if len(payload) < _CALL_MEDIA.size:
@@ -11367,13 +11753,28 @@ class CallEngine(threading.Thread):
         media.update(decoders=[c for c in VIDEO_CODECS
                                if bits & VIDEO_CODEC_BITS[c]],
                      shows={"v": (vw, vh), "s": (sw, sh)},
-                     whole=whole, lost=lost)
+                     whole=whole, lost=lost,
+                     # 22.0 (T): their counts of this side's pieces
+                     pieces=_CALL_MEDIA_PIECES.unpack_from(
+                         payload, _CALL_MEDIA.size) if len(payload) >=
+                     _CALL_MEDIA.size + _CALL_MEDIA_PIECES.size else None)
+        # 22.0 (G): how many pictures of each track they have sent
+        told_at = _CALL_MEDIA.size + _CALL_MEDIA_PIECES.size
+        media["told"] = _CALL_MEDIA_TOLD.unpack_from(payload, told_at) \
+            if len(payload) >= told_at + _CALL_MEDIA_TOLD.size else None
         before, self.their_media = self.their_media, media
         if before is None or any(before[k] != media[k] for k in
                                  ("mic", "camera", "screen", "recording",
                                   "decoders", "shows", "control", "lets",
                                   "controllable")):
             self._on_event("media", media)
+        if bool(before and before.get("repairs")) != media["repairs"]:
+            self._repairs_changed()                            # 22.0 (T)
+        video = self.video
+        if media["told"] is not None and video is not None and \
+                self._repairing():                             # 22.0 (G)
+            for track, count in zip("vs", media["told"]):
+                video.told(self.video_who, track, count)
         # 19.0 (REMOTE): this side controls theirs while it asks and they
         # let it.
         self._controlling(bool(self._control_bits & 16 and media["lets"]))
@@ -11386,11 +11787,24 @@ class CallEngine(threading.Thread):
         takes; the sound steps down with it (each rung's pair). 17.2: a
         camera they do not draw (their face set aside, a screen shown
         alone) goes at the least rung, and back to its own at once when
-        drawn again."""
+        drawn again. 22.0 (F): a share rising (_step_repaired) is checked
+        every second, their counts coming each second, so that it is at
+        its top in about 4 s, not 8; the camera every two as before. Each
+        check sets the parity's group size (_parity_size). 22.0 (G): with a
+        peer that repairs, the way's delay is read once a check (_way_delay)
+        for both; a track whose ceiling came down for their share while
+        the delay stood high (a queue filling: the way is narrow, not just
+        lossy) starts again, small (_start_again)."""
         theirs = self.their_media
-        if theirs is None or now - self._vadapted < 2.0:
+        rising = self._srising or self._sbelow is not None or \
+            self._shigh                                 # (F, G: each second)
+        every = 1.0 if rising and "s" in self._vplanned else 2.0
+        if theirs is None or now - self._vadapted < every:
             return
         self._vadapted = now
+        camera = now - self._vcamera >= 2.0
+        if camera:
+            self._vcamera = now
         base, self._vbase = self._vbase, (theirs["whole"], theirs["lost"])
         loss = 0.0
         if base is not None:
@@ -11399,6 +11813,15 @@ class CallEngine(threading.Thread):
                 loss = lost / (whole + lost)
         if self.path is None:   # 21.2.1: nothing heard lately is loss too
             loss = 1.0          # (their counts stood still: read as clean)
+        share = self._share(theirs, now)       # 22.0 (T); None: 21.2.2's
+        self.their_loss = loss if share is None else share
+        # 22.0 (G): with a peer that repairs, the way's delay read once a
+        # check; the way is narrow when it did not carry what was sent
+        grew, high = self._way_delay(now) if share is not None else \
+            (False, False)
+        self._shigh = high
+        narrow = share is not None and (share >= REPAIR_DOWN or grew)
+        self._parity_k = self._parity_size(share, narrow)   # 22.0 (F, G)
         flags = self.media["flags"]
         sound = None
         # 19.0: the codec first, since HEVC and AV1 need fewer bits for
@@ -11406,13 +11829,15 @@ class CallEngine(threading.Thread):
         codec = pick_video_codec(video_encoders(),
                                  [theirs["decoders"]]) or "h264"
         for track, on in (("v", flags & 2), ("s", flags & 4)):
+            if track == "v" and not camera:
+                continue                # 22.0 (F): a share's second check
             if not on:
                 self._vrung.pop(track, None)
                 self._vhidden.pop(track, None)
                 self._vplanned.pop(track, None)
                 continue
             if track == "s":                          # 19.0.1 (MOBILE191)
-                self._plan_screen(loss, codec, now)
+                self._plan_screen(loss, codec, now, share, grew, high)
                 continue
             rungs = VIDEO_LADDER[:VIDEO_LADDER.index(video_ceiling()) + 1]
             top = len(rungs) - 1
@@ -11431,12 +11856,15 @@ class CallEngine(threading.Thread):
             elif track == "v":           # not drawn: the least, until it is
                 self._vhidden.setdefault(track, was)
                 top = 0
-            budget = self._video_budget()
+            budget = self._video_room()                 # 22.0 (F): room
             while top and budget is not None and \
                     video_kbps(rungs[top].kbps, codec) > budget:
                 top -= 1
             at = min(was, top)
-            if loss >= 0.05:
+            if share is not None:                     # 22.0 (T)
+                at = self._rung_repaired(track, share, rungs, at, top, codec,
+                                         now)
+            elif loss >= 0.05:
                 at, self._vclean[track] = max(0, at - 1), 0
             elif loss < 0.01:
                 self._vclean[track] = self._vclean.get(track, 0) + 1
@@ -11455,9 +11883,221 @@ class CallEngine(threading.Thread):
             self._vrung[track] = at
             if track == "v":
                 sound = call_quality_kbps(rung.sound)
-        self._pair_sound(sound)
+        self._vdown.discard("s")       # 22.0 (T): stepped down for, if on
+        if camera:
+            self._vdown.discard("v")
+            self._pair_sound(sound)
+        if high:        # 22.0 (G): narrow (a queue filling), not just lossy
+            for track in sorted(self._vrestart):
+                self._start_again(track, now)
+        self._vrestart.clear()
 
-    def _plan_screen(self, loss: float, codec: str, now: float) -> None:
+    def _share(self, theirs: dict, now: float) -> Optional[float]:
+        """22.0 (T), each check: with a peer that repairs, the share of the
+        pieces of this side's they knew of since the last check that did
+        not come from their first sending (their PKT_MEDIA's counts); None
+        with one that does not, every number then 21.2.2's. A check of
+        fewer than REPAIR_SAMPLE pieces is held when any was missed, else
+        clean. And what this side sent of each track meanwhile, first and
+        again (_sent, kbit/s): what the way really carried; 22.0 (F): and
+        of it, parity's bytes to the rest's (_psent)."""
+        with self._vlock:
+            sent, parity = dict(self._vbytes), self._vparity
+        before, self._sent_base = self._sent_base, (now, sent, parity)
+        if before is not None:
+            took = max(0.001, now - before[0])
+            self._sent = {t: (sent[t] - before[1][t]) * 8 / 1000 / took
+                          for t in sent}
+            parity -= before[2]
+            rest = sum(sent.values()) - sum(before[1].values()) - parity
+            self._psent = parity / rest if rest > 0 else 0.0
+        pieces = theirs.get("pieces")
+        if not self._repairing() or pieces is None:
+            self._pbase = None
+            return None
+        base, self._pbase = self._pbase, pieces
+        if base is None:
+            return 0.0
+        known, missed = pieces[0] - base[0], pieces[1] - base[1]
+        if known < 0 or missed < 0:             # their counts began again
+            return 0.0
+        if known >= REPAIR_SAMPLE:
+            return min(1.0, missed / known)
+        return REPAIR_CLEAN if missed else 0.0
+
+    def _rung_repaired(self, track: str, share: float, rungs: tuple, at: int,
+                       top: int, codec: str, now: float = 0.0) -> int:
+        """22.0 (T): a camera's rung with a peer that repairs (`share`, as
+        _share): under REPAIR_CLEAN clean (a rung up after three such
+        checks, as before); up to REPAIR_DOWN held (a lossy way is not a
+        narrow one); from it down to the highest rung that takes no more
+        than REPAIR_FILL x (1 - share) of what was really sent, one rung at
+        the least, and started again (22.0, G: _start_again; not for their
+        share again while that settles). A picture too large (_too_large),
+        or nothing heard lately: a rung down."""
+        clean = self._vclean.get(track, 0)
+        if share >= REPAIR_DOWN and now >= self._vsettle.get(track, 0.0):
+            room = REPAIR_FILL * (1 - share) * self._sent.get(track, 0.0) / \
+                (1 + self._parity_share())        # 22.0 (F): parity on top
+            at = max([i for i in range(at)
+                      if video_kbps(rungs[i].kbps, codec) <= room], default=0)
+            clean = 0
+            self._vrestart.add(track)       # 22.0 (G): started again, small
+        elif track in self._vdown or self.path is None:
+            at, clean = max(0, at - 1), 0
+        elif share >= REPAIR_CLEAN:
+            clean = 0
+        else:
+            clean += 1
+            if clean >= 3:
+                at, clean = min(top, at + 1), 0
+        self._vclean[track] = clean
+        return at
+
+    def _step_repaired(self, share: float, step: int, clean: int,
+                       codec: str, now: float, grew: bool = False,
+                       high: bool = False) -> tuple:
+        """22.0 (T): this side's shared screen's step of SCREEN_STEPS (0 the
+        highest), and its clean checks, with a peer that repairs (`share`,
+        as _share). A share begins at the highest step no more than
+        SCREEN_START kbit/s, and so does a new size, rate or codec of it (a
+        new coder: a new key frame); it goes up a step each clean check
+        until the first that is not, then after three clean checks, as
+        before, but not to a step the way could not carry in the last
+        REPAIR_RETRY seconds. Under REPAIR_CLEAN clean; up to REPAIR_DOWN
+        held (a lossy way is not a narrow one); from it, or with the way's
+        delay grown (`grew`), the way did not carry it: down to the highest
+        step that takes no more than REPAIR_FILL x (1 - share) of what was
+        really sent, one step at the least. A picture too large
+        (_too_large), or nothing heard lately: a step down.
+
+        22.0 (G): `grew` and `high` are the delay read once a check
+        (_way_delay). A share at REPAIR_DOWN or more marks the screen to
+        start again, small (_start_again, if the delay is high: a queue
+        filling, not a lossy way). No step up while the delay is `high`
+        (RISE_HOLD), and the step above is then not tried for REPAIR_RETRY
+        either: the queue was filling. At the last step, a way that does
+        not carry it takes the ceiling below it (_below), clean checks
+        bringing it back up."""
+        last = len(SCREEN_STEPS) - 1
+        lines, rate = self.screen_ask
+        fps = rate or (self._sfps if "s" in self._vplanned else screen_fps())
+        size = (lines or VIDEO_SCREEN.short, codec, fps)
+        steps = [video_kbps(kbps, codec)
+                 for kbps in screen_steps(size[0], fps)]
+        if self._vplanned.get("s") != size:
+            # A share begins, or its size, rate or codec is new (the side
+            # controlling it asked: a new coder): its first key frame small.
+            self._srising, self._sbarred = True, (-1, 0.0)
+            self._sbelow = None
+            return next((i for i, kbps in enumerate(steps)
+                         if kbps <= SCREEN_START), last), 0
+        trouble = "s" in self._vdown or self.path is None
+        settled = now >= self._vsettle.get("s", 0.0)    # 22.0 (G)
+        down = share >= REPAIR_DOWN and settled
+        if down or (not trouble and grew and settled):
+            self._srising = False
+            self._sbarred = (step, now + REPAIR_RETRY)  # not carried
+            room = None
+            if down:
+                self._vrestart.add("s")         # 22.0 (G): start again
+                room = REPAIR_FILL * (1 - share) * \
+                    self._sent.get("s", 0.0) / (1 + self._parity_share())
+            if step < last:
+                step += 1
+                while room is not None and step < last and steps[step] > room:
+                    step += 1
+                if step < last or room is None or steps[last] <= room:
+                    return step, 0
+            self._below(room, steps[last])      # 22.0 (G): not even the last
+            return step, 0
+        if trouble:
+            self._srising = False
+            if step == last:
+                self._below(None, steps[last])
+            return min(last, step + 1), 0
+        if share >= REPAIR_CLEAN:
+            self._srising = False
+            return step, 0
+        clean += 1
+        barred, until = self._sbarred
+        if self._sbelow is not None:    # 22.0 (G): back up, each clean check
+            if not high:
+                higher = int(self._sbelow / REPAIR_FILL)
+                if higher < steps[last]:
+                    self._sbelow = higher
+                elif not (barred >= last and now < until):
+                    self._sbelow = None
+                    log.info("video: the screen back on its last step")
+            return step, 0
+        if not (self._srising or clean >= 3):
+            return step, clean
+        if high and step:           # 22.0 (G): the queue is filling: held
+            log.info("video: the way's delay rose to %d ms (least %d): the "
+                     "screen held at step %d", self.rtt_ms or 0,
+                     self._rtt_floor or 0, step)
+            self._srising = False
+            self._sbarred = (step - 1, now + REPAIR_RETRY)
+            return step, 0
+        if step - 1 <= barred and now < until:      # not carried lately
+            return step, clean
+        step = max(0, step - 1)
+        if not step:
+            self._srising = False   # 22.0 (F): at its top, checked as before
+        return step, 0
+
+    def _below(self, room: Optional[float], last: int) -> None:
+        """22.0 (G): a screen whose last step (`last`, kbit/s) the way did
+        not carry: its ceiling what the way carried (`room`, as
+        _step_repaired works it out, with a share at REPAIR_DOWN or more),
+        and REPAIR_FILL less than it was at the least; SCREEN_LEAST at the
+        least (_plan_screen holds the plan to it)."""
+        was = self._sbelow if self._sbelow is not None else last
+        less = was * REPAIR_FILL
+        self._sbelow = max(SCREEN_LEAST,
+                           int(less if room is None else min(less, room)))
+        log.info("video: the way did not carry the screen's last step: "
+                 "%d kbit/s", self._sbelow)
+
+    def _way_delay(self, now: float) -> tuple:
+        """22.0 (G), once a check with a peer that repairs: whether the way's
+        delay has grown (_delay_grew), and whether it stands above its
+        least by more than RISE_HOLD (no step up then: the queue is
+        filling). Its least: the lowest of the last RISE_LEAST round trips
+        measured, for _delay_grew too (whose own is learnt at the checks:
+        on a 1 Mbit/s upload the first came with the queue half full)."""
+        lately = self._log["rtt"][-RISE_LEAST:]
+        if lately and (self._rtt_floor is None or
+                       min(lately) < self._rtt_floor):
+            self._rtt_floor = min(lately)
+        least, rtt = self._rtt_floor, self.rtt_ms
+        grew = self._delay_grew(now)
+        high = rtt is not None and least is not None and \
+            rtt > least * (1 + RISE_HOLD[0]) + RISE_HOLD[1]
+        return grew, high
+
+    def _start_again(self, track: str, now: float) -> None:
+        """22.0 (G): the way did not carry what `track` sent (their share at
+        REPAIR_DOWN or more, its ceiling just come down, and the delay
+        standing high: a queue filling): what was kept of it and what
+        waited to go again is let go, asks for it neither answered nor
+        taken for pictures gone (KeptPieces.forget), and one key frame made
+        at the new ceiling, to which the receiver jumps whole. The past is
+        not mended through a way that cannot carry the present. Their
+        share and the delay are not taken for the way's for RESTART_SETTLE
+        and two round trips after (they are still the past's)."""
+        self._kept[track].forget()
+        self._resend[track].clear()
+        self._vsettle[track] = now + RESTART_SETTLE + \
+            2 * (self.rtt_ms or 0.0) / 1000
+        self._on_event("video_key", track)
+        log.info("video: the way did not carry the %s: started again at %d "
+                 "kbit/s", "screen" if track == "s" else "camera",
+                 self._vkbps.get(track, 0))
+
+    def _plan_screen(self, loss: float, codec: str, now: float,
+                     share: Optional[float] = None, grew: bool = False,
+                     high: bool = False) -> None:
         """19.0.1 (MOBILE191): this side's shared screen, every two
         seconds. Its ceiling a step of SCREEN_STEPS lower while the other
         side loses pictures (5 % or more) or the way's delay has grown (a
@@ -11465,9 +12105,16 @@ class CallEngine(threading.Thread):
         never above what the way takes, nor what the side controlling it
         asks (Data saver: screen_cap). 21.2: its size and rate what that
         side asks (screen_ask), the steps theirs (screen_steps); else
-        VIDEO_SCREEN's size and this computer's rate, as before."""
+        VIDEO_SCREEN's size and this computer's rate, as before. 22.0 (T):
+        with a peer that repairs, `share` decides, not `loss`
+        (_step_repaired, with the delay read for it: `grew`, `high`); and
+        never above SCREEN_MOST. 22.0 (G): nor above a ceiling below the
+        last step (_sbelow)."""
         step, clean = self._sstep, self._vclean.get("s", 0)
-        if loss >= 0.05 or self._delay_grew(now):
+        if share is not None:                         # 22.0 (T)
+            step, clean = self._step_repaired(share, step, clean, codec, now,
+                                              grew, high)
+        elif loss >= 0.05 or self._delay_grew(now):
             step, clean = min(len(SCREEN_STEPS) - 1, step + 1), 0
         elif loss < 0.01:
             clean += 1
@@ -11479,15 +12126,64 @@ class CallEngine(threading.Thread):
         lines, rate = self.screen_ask
         short, fps = lines or VIDEO_SCREEN.short, rate or self._sfps
         kbps = video_kbps(screen_steps(short, fps)[step], codec)
+        kbps = min(kbps, SCREEN_MOST)          # 22.0 (T): what one may take
+        if share is None:                       # 22.0 (G): below the last
+            self._sbelow = None                 # (with a peer that repairs)
+        elif self._sbelow is not None:
+            kbps = min(kbps, self._sbelow)
         if self.screen_cap:
             kbps = min(kbps, self.screen_cap)
-        budget = self._video_budget()
+        budget = self._video_room()                     # 22.0 (F): room
         if budget is not None:
             kbps = min(kbps, budget)
         told, size = self._vkbps.get("s", kbps), (short, codec, fps)
         if self._vplanned.get("s") != size or abs(kbps - told) > told // 10:
             self._vplanned["s"], self._vkbps["s"] = size, kbps
             self._on_event("video_plan", ("s", (short, fps, kbps), codec))
+
+    def _parity_size(self, share: Optional[float],
+                     narrow: bool = False) -> int:
+        """22.0 (F), each check: how many pieces a group is for one parity
+        piece in each picture this side sends (video_parity): PARITY_GROUPS'
+        for their share (_share); none with a peer that does not repair
+        (`share` None), nor once it has been under PARITY_OFF for
+        PARITY_CLEAN checks running. 22.0 (G): nor while the way is narrow
+        (it did not carry what was sent), and PARITY_NARROW checks after."""
+        if share is None:
+            self._pclean, self._pnarrow = PARITY_CLEAN, 0
+            return 0
+        self._pclean = self._pclean + 1 if share < PARITY_OFF else 0
+        if narrow:
+            self._pnarrow = PARITY_NARROW
+            return 0
+        if self._pnarrow:
+            self._pnarrow -= 1
+            return 0
+        if self._pclean >= PARITY_CLEAN:
+            return 0
+        return next(size for under, size in PARITY_GROUPS if share < under)
+
+    def _parity_share(self) -> float:
+        """22.0 (F): what parity adds to what is sent: one piece in
+        _parity_k at the least, and as much as it added at the last check
+        (_psent: a picture of a few pieces has a whole one, the screen's
+        pictures are often three or four)."""
+        if not self._parity_k:
+            return 0.0
+        return max(1 / self._parity_k, self._psent)
+
+    def _video_room(self) -> Optional[int]:
+        """22.0 (F): _video_budget, less, with a peer that repairs, room for
+        what goes on top of the plan: its parity (_parity_share) and the
+        pieces sent again (about the share they lately missed). The plan
+        times one plus both is within the budget, so the extras never meet
+        the way's limits (the relay's 1,000 packets a second). With a peer
+        that does not repair, the budget as 21.2.2 has it."""
+        budget = self._video_budget()
+        if budget is None or not self._repairing():
+            return budget
+        extra = self._parity_share() + self.their_loss
+        return max(64, int(budget / (1 + extra)))
 
     def _delay_grew(self, now: float) -> bool:
         """19.0.1: the way's delay now well over the least it has been (a
@@ -11593,6 +12289,38 @@ class CallEngine(threading.Thread):
                 "held_ms": self._jitter.held_ms, "late": self._jitter.late,
                 "speaker": audio.facts() if audio is not None else ""}
 
+    def account(self) -> dict:
+        """22.0 (O): what a remote session's account reads each second
+        (RemoteControlMixin._account_facts), from any thread, as it stands:
+        the way and its round trip; the counts kept since the call began
+        (pieces sent, sent again and as parity; of the other side's pieces,
+        those known of and missed, asked for again, come back and rebuilt;
+        key frames asked for by this side and by theirs; their share lost
+        at the last check); whether pieces are sent again in this call;
+        this side's screen's ceiling, the kbit/s it sent at the last check
+        and its bytes sent; the other side's pictures decoded, whole and
+        lost. Nothing is worked out on this engine's thread for it."""
+        video = self.video
+        counts = video.pieces(self.video_who) if video is not None else \
+            PieceCounts()
+        whole, lost = video.lost() if video is not None else (0, 0)
+        with self._vlock:
+            screen_bytes = self._vbytes["s"]
+        return {"path": self.path, "rtt": self.rtt_ms,
+                "sent": self.pieces_sent, "resent": self.pieces_resent,
+                # parity sent and pieces rebuilt from it: 0 where not kept
+                "parity": getattr(self, "pieces_parity", 0),
+                "rebuilt": getattr(self, "pieces_rebuilt", 0),
+                "known": counts.known, "missed": counts.missed,
+                "asked": self.pieces_asked, "back": self.pieces_back,
+                "keys_asked": self.keys_asked,
+                "keys_theirs": self.keys_theirs,
+                "their_loss": self.their_loss, "repairs": self._repairing(),
+                "ceiling": self._vkbps.get("s"),
+                "sending": self._sent.get("s"), "bytes": screen_bytes,
+                "pictures": video.pictures if video is not None else 0,
+                "whole": whole, "lost": lost}
+
     def hangup(self) -> None:
         """Tell the other side straight away (the 'end' message follows
         through the relay), then stop."""
@@ -11625,6 +12353,7 @@ class CallEngine(threading.Thread):
                     except Exception:
                         log.exception("call: a step failed")
                 now = time.monotonic()
+                self._send_repairs(now)                    # 22.0 (T)
                 if now >= tick:
                     step = self._tick_ms() / 1000.0
                     tick = tick + step
@@ -11815,7 +12544,10 @@ class CallEngine(threading.Thread):
             self._heard_media(payload)
         elif ptype == PKT_VKEY:
             if payload and payload[0] in (ROOM_TRACK["v"], ROOM_TRACK["s"]):
+                self.keys_theirs += 1                     # 22.0: counted
                 self._on_event("video_key", ROOM_TRACK_NAME[payload[0]])
+        elif ptype == PKT_VNACK:                                  # 22.0
+            self._asked(payload, now)
         elif ptype == PKT_INPUT:                                  # 19.0
             self._take_input(payload)
         elif ptype == PKT_RCMD:                                   # 19.0.1
@@ -12749,9 +13481,127 @@ SCREEN_STEPS = (8000, 5000, 3000, 1800, 1000, 600)
 #: what it sent while it moved (a picture never coded again keeps the
 #: quality of its first: 43 dB where 53 is clean), then not at all.
 SCREEN_SETTLE = 1.0
+#: 22.0 (E): ...though not past a picture with nothing left in it. x264
+#: codes a still screen it has sharpened as far as it goes the same way
+#: each time: pictures of skips, each the size of the one before (at 1,440
+#: lines 70 to 500 bytes; one still sharpening is larger, or not the same
+#: twice). So SCREEN_SHARP pictures in a row coded while the screen stood
+#: still, each the size of the one before it and a trifle (SCREEN_TRIFLE:
+#: bytes, and bytes a macroblock; 1,064 at 1,440 lines), end the settling:
+#: what the other side holds then is as sharp as after the whole second
+#: (96 changes, 480 to 1,440 lines, two ceilings, two of x264's settings:
+#: 0.002 dB at the most), at the full ceiling in 8 pictures (the median)
+#: rather than 31. A chip's coder, whose pictures never get that small
+#: (its filler), codes the whole second as before.
+SCREEN_TRIFLE, SCREEN_SHARP = (200, 0.06), 1
+#: 22.0 (E): a shared screen unchanged for SCREEN_STILL seconds, with no
+#: input from the side controlling it for as long, is looked at (compared;
+#: read too, through the service's helper) SCREEN_STILL_RATE times a second,
+#: not its plan's 30 or 60. Input brings the plan's rate back at once; a
+#: change that no input caused is seen by the next look.
+SCREEN_STILL, SCREEN_STILL_RATE = 2.0, 10
+#: 22.0 (T): a piece lost is sent again, in a 1-to-1 call whose two apps
+#: both say they repair (CALL_MEDIA_FLAGS): the side receiving asks for what
+#: it misses (VideoAssembler.asks) and the pictures after it wait; the side
+#: sending keeps each piece VIDEO_KEEP seconds, VIDEO_KEEP_BYTES a track at
+#: the most (KeptPieces), and sends one asked for again at most
+#: VIDEO_RESENDS times, through a bucket of its own that takes REPAIR_SHARE
+#: of the track's plan (CallEngine._send_repairs). Before, one piece lost
+#: lost its picture, and the key frame asked for then (120 to 190 pieces at
+#: 1,440 lines) was itself lost 7 times in 10 at 1 % loss.
+VIDEO_KEEP, VIDEO_KEEP_BYTES = 2.0, 4 << 20
+VIDEO_RESENDS, REPAIR_SHARE = 3, 0.5
+#: ...at most this many asks are read a second, each looking at no more
+#: than VIDEO_MAX_PIECES pieces: what a peer can make the engine's thread
+#: (which carries the call's sound) do.
+REPAIR_ASKS = 200
+#: ...a stream that asked for REPAIR_PROOF pictures, gave each up, and never
+#: had a piece come back asks no more for the rest of the call (a way that
+#: drops PKT_VNACK): as 21.2.2 from then (VideoReceiver._unanswered).
+REPAIR_PROOF = 3
+#: ...the sending rate with a peer that repairs (CallEngine._share,
+#: _step_repaired): the share of pieces that did not come from their first
+#: sending, under REPAIR_CLEAN clean, up to REPAIR_DOWN held (a lossy way is
+#: not a narrow one), from REPAIR_DOWN down to the highest step that takes
+#: no more than REPAIR_FILL of what the way carried. A check of fewer than
+#: REPAIR_SAMPLE pieces (a still screen) says too little for a share: held
+#: when any was missed, else clean.
+REPAIR_CLEAN, REPAIR_DOWN, REPAIR_FILL, REPAIR_SAMPLE = 0.02, 0.10, 0.85, 50
+#: ...and a screen shared with one starts at the highest of its
+#: SCREEN_STEPS no more than SCREEN_START kbit/s, going up a step each
+#: clean check until the first that is not. Its key frames (SCREEN_VBV of
+#: a second of the ceiling) are then 47 kB at the most, which a home
+#: router's queue (64 kB) takes whole from a slow upload; the middle step
+#: (4,600 kbit/s at 1,440 lines: 144 kB) overflowed it on 1 and 3 Mbit/s,
+#: and was lost piece by piece until the ceiling came down (run_matrix).
+SCREEN_START = 1500
+#: ...a step the way could not carry (REPAIR_DOWN of the pieces not from
+#: their first sending, or its delay grown) is not tried again for
+#: REPAIR_RETRY seconds: over a 1 Mbit/s upload each try filled the
+#: router's queue and stopped the picture for seconds (run_matrix, slow1).
+REPAIR_RETRY = 30.0
+#: 22.0 (F): parity sent ahead. While the other side reports pieces missed
+#: (their share: CallEngine._share), each picture sent to a 1-to-1 peer
+#: that repairs carries a parity piece for each group of about K of its
+#: pieces, and one piece lost of a group is rebuilt there at once, with no
+#: round trip (T's ask held every picture after it for one: 12 drawn a
+#: second of the 23 decoded at 1 % lost on a 315 ms way). K is
+#: PARITY_GROUPS' first whose share theirs is under; none once it has been
+#: under PARITY_OFF for PARITY_CLEAN checks running (a clean way pays
+#: nothing).
+PARITY_OFF, PARITY_CLEAN = 0.002, 3
+PARITY_GROUPS = ((0.01, 10), (0.03, 5), (float("inf"), 3))
+#: 22.0 (G): a narrow way. A way that loses pieces and still carries what
+#: is sent is mended (T, F); one that does not carry it is sent less, and
+#: started again. Narrow, at a check: their share at REPAIR_DOWN or more,
+#: or the way's delay grown (_delay_grew). Then, and for PARITY_NARROW
+#: checks after, no parity: on a 1 Mbit/s upload the lowest step with a
+#: group of 3's parity, the pieces sent again and the sound stayed above
+#: the link for good (run_matrix, slow1: 0.7 pictures a second).
+PARITY_NARROW = 3
+#: ...a share rising holds (no step up, and the step above it not tried for
+#: REPAIR_RETRY) at a check whose round trip stands above its least by more
+#: than RISE_HOLD (a share of the least, and ms): the queue is filling. On
+#: a 3 Mbit/s upload, at the step below the one that broke it (2,700 and
+#: 4,600 kbit/s), it read 158 to 203 ms against 125, and 127 to 148 once
+#: the share had settled there. With 15 % and 20 ms, 3 runs of 7 went up
+#: to 4,600 all the same (the longest wait 0.9 to 2.2 s); with these, 1 of
+#: 8 (0.6 s); on the lossy links it stood 13 ms or more under them.
+RISE_HOLD = (0.10, 15)
+#: ...its least, and _delay_grew's with a peer that repairs: the lowest of
+#: the last RISE_LEAST round trips measured (a minute or so of pings).
+#: _delay_grew's own is learnt at the checks, and on a 1 Mbit/s upload the
+#: first came with the queue already half full (327 ms where the way's own
+#: is 130): its delay never "grew" there.
+RISE_LEAST = 120
+#: ...and a track started again (_start_again) is not taken down again for
+#: RESTART_SETTLE seconds and two round trips: what their share and the
+#: delay say then is still the past's (the pieces the full queue dropped,
+#: the queue draining). On a 1 Mbit/s upload it went 765, 340, 200 kbit/s
+#: in three seconds without. While the delay stands high (RISE_HOLD), as
+#: while a share rises or is below its last step, a check each second.
+RESTART_SETTLE = 1.0
+#: ...and where a screen's last step is not carried either, its ceiling
+#: follows what the way carried (REPAIR_FILL of it, a share at REPAIR_DOWN
+#: or more; REPAIR_FILL less each check while the delay stays grown), down
+#: to SCREEN_LEAST kbit/s, and clean checks bring the steps back: checked
+#: each second as a share rising, REPAIR_FILL up each, held while the
+#: delay is high (each third check, from 200 kbit/s back to a 1,440-line
+#: screen's last step, 900, took nine: most of a minute).
+SCREEN_LEAST = 200
+#: A screen's ceiling, kbit/s, at the most: SCREEN_VBV of a second of it is
+#: VIDEO_MAX_PIECES pieces, the largest picture a receiver takes.
+SCREEN_MOST = int(VIDEO_MAX_PIECES * VIDEO_PIECE_BYTES * 8 / 1000 / SCREEN_VBV)
 #: A piece's flags: a key frame, the picture's first piece; the low two
 #: bits are its layer (0 the smallest of a room's three sizes).
 VIDEO_KEY, VIDEO_START, VIDEO_LAYER = 0x80, 0x40, 0x03
+#: 22.0 (F): ...and a parity piece (parity_pieces), sent only to a 1-to-1
+#: peer that repairs: its `piece` is its group, its `of how many` the
+#: picture's pieces. After its header, _PARITY_HEAD (how many groups the
+#: picture's pieces are in, the picture's last piece's length), then the
+#: group's parity.
+VIDEO_PARITY = 0x20
+_PARITY_HEAD = struct.Struct("!BH")
 #: Inside the seal: codec, flags, the picture's number, piece, of how many.
 _VIDEO_PIECE = struct.Struct("!BBIHH")
 
@@ -12769,8 +13619,20 @@ def screen_fps() -> int:
 #: blurry"): the sizes the side controlling a computer may ask its screen
 #: at, by the shorter side (never more than the screen's own), and the
 #: rates. 0 in either: Auto (remote_lines_asked; the computer's own rate).
-REMOTE_LINES = (480, 720, 1080, 1440)
+#: 22.0 (NATIVE32): and 2160, REMOTE_NATIVE.
+REMOTE_LINES = (480, 720, 1080, 1440, 2160)
 REMOTE_RATES = (15, 30, 60)
+#: 22.0 (NATIVE32): Picture size's "Their screen's own": a screen at its
+#: own size, up to 4K (SCREEN_LONGEST across). x264 codes a screen best at
+#: its own size; a 4K one asked for 1440 lines was resampled each picture,
+#: every word with it. A computer offers it, a phone not (it draws a
+#: computer's screen smaller: remote_line_choices). Auto stays 1440: at its
+#: own size a 4K screen is 2.25 times the pixels to code at each change. A
+#: Ferritext before 22.0 takes a size it does not know as none, and sends
+#: 1080 lines: so a limit word asks for this one in "hn", which only 22.0
+#: on reads, and says REMOTE_BEFORE in "h", the most one before 22.0 sends
+#: (remote_limit_word).
+REMOTE_NATIVE, REMOTE_BEFORE = 2160, 1440
 
 
 def screen_steps(lines: int, fps: int) -> tuple:
@@ -12781,6 +13643,14 @@ def screen_steps(lines: int, fps: int) -> tuple:
     each changed less), measured in bench_remote_212.py."""
     k = (lines / VIDEO_SCREEN.short) ** 1.5 * (fps / VIDEO_SCREEN.fps) ** .6
     return tuple(max(100, int(kbps * k) // 100 * 100) for kbps in SCREEN_STEPS)
+
+
+def screen_top(lines: int, fps: int, codec: str = "h264") -> int:
+    """22.0 (NATIVE32): the most a screen coded at `lines` and `fps` may
+    take, kbit/s, as CallEngine._plan_screen holds it: its highest step in
+    `codec`, never above SCREEN_MOST (2160 lines' 22.6 Mbit/s is held to
+    19.2)."""
+    return min(video_kbps(screen_steps(lines, fps)[0], codec), SCREEN_MOST)
 
 
 def video_ceiling() -> VideoRung:
@@ -12889,6 +13759,55 @@ def video_pieces(data: bytes) -> list:
     return [data[i:i + size] for i in range(0, len(data), size)] or [b""]
 
 
+def parity_pieces(pieces: list, size: int) -> list:
+    """22.0 (F): the parity of a picture cut into `pieces` (video_pieces),
+    in groups of `size` pieces or so: interleaved, piece i in group
+    i mod G, G = ceil(count / size) (255 at the most), so that a run of G
+    lost in a row loses one piece a group at the most. A group's parity:
+    _PARITY_HEAD (G, the last piece's length), then the XOR of its pieces,
+    each padded with zeros to VIDEO_PIECE_BYTES (a picture of one piece:
+    to its own length). XOR as Python's integers: done in C, a 600-piece
+    picture in a millisecond or so."""
+    count = len(pieces)
+    groups = min(255, -(-count // max(1, size)))
+    width = VIDEO_PIECE_BYTES if count > 1 else len(pieces[0])
+    head = _PARITY_HEAD.pack(groups, len(pieces[-1]))
+    out = []
+    for group in range(groups):
+        xor = 0
+        for piece in pieces[group::groups]:
+            xor ^= int.from_bytes(piece.ljust(width, b"\0"), "big")
+        out.append(head + xor.to_bytes(width, "big"))
+    return out
+
+
+def parity_read(group: int, count: int, data: bytes) -> Optional[tuple]:
+    """22.0 (F): a parity piece of group `group` of a picture of `count`
+    pieces, after its header: (G, the last piece's length, the parity);
+    None for one that cannot be (its group past G, G past the pieces, a
+    parity not as long as parity_pieces makes it)."""
+    if len(data) < _PARITY_HEAD.size:
+        return None
+    groups, last = _PARITY_HEAD.unpack_from(data)
+    parity = data[_PARITY_HEAD.size:]
+    width = VIDEO_PIECE_BYTES if count > 1 else last
+    if not group < groups <= count or last > VIDEO_PIECE_BYTES or \
+            (count > 1 and not last) or len(parity) != width:
+        return None
+    return groups, last, parity
+
+
+def parity_rebuild(parity: bytes, others: list, length: int) -> bytes:
+    """22.0 (F): a group's one missing piece: its parity XOR the group's
+    other pieces (each padded as parity_pieces pads it), cut to `length`
+    (VIDEO_PIECE_BYTES, or the picture's last piece's)."""
+    width = len(parity)
+    xor = int.from_bytes(parity, "big")
+    for piece in others:
+        xor ^= int.from_bytes(piece[:width].ljust(width, b"\0"), "big")
+    return xor.to_bytes(width, "big")[:length]
+
+
 def room_packet_ms(session: "CallSession") -> int:
     """How long this device's packets of sound are in a room (17.0): as
     Settings › Calls › Prefer has it; 20 ms while anyone in the call is on
@@ -12939,21 +13858,117 @@ def pick_video_codec(mine: list, theirs: list) -> Optional[str]:
                  if c in mine and all(c in t for t in theirs)), None)
 
 
+def pack_vnack(track: int, entries: list) -> bytes:
+    """22.0 (T): a PKT_VNACK payload: the track's byte, then at most
+    VNACK_MOST entries (the picture's number, its first piece, how many)."""
+    return bytes([track]) + b"".join(
+        _VNACK_ENTRY.pack(number & 0xFFFFFFFF, first, count)
+        for number, first, count in entries[:VNACK_MOST])
+
+
+def unpack_vnack(payload: bytes) -> Optional[tuple]:
+    """(track, [(number, first, how many)]) from a PKT_VNACK payload; None
+    for anything malformed, or with more than VNACK_MOST entries."""
+    entries, extra = divmod(len(payload) - 1, _VNACK_ENTRY.size)
+    if entries < 1 or extra or entries > VNACK_MOST:
+        return None
+    return payload[0], [_VNACK_ENTRY.unpack_from(payload,
+                                                 1 + n * _VNACK_ENTRY.size)
+                        for n in range(entries)]
+
+
+class PieceCounts:
+    """22.0 (T): how one sender's pictures came to this side since the call
+    began, each piece counted once: pieces known of (come, or given up), of
+    them missed (asked for again, or given up never asked for: not come
+    from their first sending), asked for, and of those come back; and
+    pictures asked for and given up all the same (REPAIR_PROOF: kept here,
+    by sender, as a stream quiet for two seconds is started anew); 22.0
+    (F): and pieces rebuilt from parity (known and missed too, not asked).
+    Counted on a VideoReceiver's thread; read by the call's engine
+    (PKT_MEDIA's counts, and its own for the session's account)."""
+
+    __slots__ = ("known", "missed", "asked", "back", "unanswered", "rebuilt")
+
+    def __init__(self) -> None:
+        self.known = self.missed = self.asked = self.back = 0
+        self.unanswered = self.rebuilt = 0
+
+
+class _Held:
+    """22.0 (T): a picture a VideoAssembler that repairs waits for: its
+    pieces (None until one of them says how many: a picture none of which
+    came), when it was first known of, and whether, when and how far it
+    was asked for (`asked_all`: whole, as VNACK_ALL). 22.0 (F): its parity
+    pieces come (group -> parity), how many groups, its last piece's
+    length."""
+
+    __slots__ = ("codec", "flags", "pieces", "got", "since", "asked",
+                 "asked_at", "asked_upto", "asked_all", "parity", "groups",
+                 "last")
+
+    def __init__(self, now: float) -> None:
+        self.codec = self.flags = self.got = self.asked_upto = 0
+        self.pieces: Optional[list] = None
+        self.since, self.asked_at = now, 0.0
+        self.asked = self.asked_all = False
+        self.parity: Optional[dict] = None
+        self.groups = self.last = 0
+
+    @property
+    def whole(self) -> bool:
+        return self.pieces is not None and self.got == len(self.pieces)
+
+
 class VideoAssembler:
     """One stream's pieces put back into pictures, in order (17.0). A
     picture whose pieces stop coming (a later one is whole first, or it
     waited WAIT) is given up; after that only a key frame is decoded, and
     `need_key` says so until one comes. Nothing is sent again: a key frame
-    costs less than waiting for one piece."""
+    costs less than waiting for one piece.
+
+    22.0 (T): so it is with `repair` off (put, expire: rooms, and an app
+    before 22.0). With it on (a 1-to-1 call whose sender repairs) a piece
+    missing is asked for (asks), the pictures after it wait in order until
+    it comes (gather) or has been waited for too long (expire_held), and a
+    key frame is asked for only then. 22.0 (F): and a piece lost whose
+    group's parity comes is rebuilt at once (_rebuild); a stream that
+    does not repair never takes a parity piece (VideoReceiver._piece)."""
 
     WAIT = 0.3
+    #: 22.0 (T), repairing: pictures waiting at the most (more: far behind,
+    #: started again from a key frame, as put does past 16): two seconds of
+    #: a screen at 30 a second, past the longest a picture is waited for.
+    HOLD_MOST = 64
+    #: ...a piece missing is asked for once one sent after it has been heard
+    #: for REORDER (a way may swap two packets), a picture's last pieces
+    #: once the stream has been quiet for TAIL, a picture again after
+    #: max(REASK, 1.5 round trips)...
+    REORDER, TAIL, REASK = 0.01, 0.04, 0.05
+    #: ...and one missing is given up after four round trips and 0.2 s,
+    #: within these (seconds): time for three asks, and no longer than a
+    #: picture is better waited for than a key frame.
+    GIVE_UP_LEAST, GIVE_UP_MOST = 0.4, 1.5
+    #: 22.0 (F): a stream that had a parity piece this lately (seconds: a
+    #: rate check's time, and more than a slow screen's pictures apart) has
+    #: parity coming, after each picture's last piece: what that may
+    #: rebuild is not asked for until it has had its time (asks).
+    PARITY_FRESH = 2.0
 
-    def __init__(self) -> None:
+    def __init__(self, repair: bool = False,
+                 counts: Optional[PieceCounts] = None) -> None:
         self._open: dict = {}     # number -> [codec, flags, pieces, got, at]
         self.done: Optional[int] = None    # the newest handed on or given up
         self.need_key = True
         self.lost = self.whole = self.skipped = 0
         self.heard = 0.0
+        # 22.0 (T): repairing, _open holds a _Held a picture instead.
+        self.repair = repair
+        self.counts = counts if counts is not None else PieceCounts()
+        self._newest: Optional[tuple] = None   # (number, piece) heard
+        self._marks: deque = deque()           # (when, number, piece) it moved
+        self._parity_at: Optional[float] = None    # 22.0 (F): one last heard
+        self._told: Optional[tuple] = None   # 22.0 (G): (newest sent, when)
 
     @property
     def wants_key(self) -> bool:
@@ -13022,6 +14037,337 @@ class VideoAssembler:
                                      else upto - 1)
                 self.need_key = True
             self.done = upto
+
+    # ---- 22.0 (T): a stream whose sender sends pieces again ----------------
+    @property
+    def waiting(self) -> bool:
+        """Something is missing, or waits for what is."""
+        return bool(self._open)
+
+    @property
+    def key_coming(self) -> bool:
+        """Repairing: a piece of a key frame has come, and the rest is on
+        its way or asked for. Another key frame asked for meanwhile would
+        only join it on the way: over a slow upload each one asked for, two
+        a second, crowded out the one before, and none ever came whole."""
+        return self.repair and any(
+            e.pieces is not None and e.flags & VIDEO_KEY
+            for e in self._open.values())
+
+    @property
+    def unheard(self) -> bool:
+        """REPAIR_PROOF pictures of its sender's asked for and given up,
+        and no piece asked for ever came: the sender does not answer (or
+        the way drops the asks)."""
+        return self.counts.unanswered >= REPAIR_PROOF and not self.counts.back
+
+    def set_repair(self, on: bool) -> None:
+        """Missing pieces asked for from now (on), or no longer (off: what
+        waits is given up, a key frame needed, and the stream goes on as
+        21.2.2's). Turned on only between pictures, nothing open: what is
+        under way is put's to finish."""
+        if on == self.repair or (on and self._open):
+            return
+        if self._open:
+            self._drop(max(self._open))
+        self.repair, self._newest, self._told = on, None, None
+        self._marks.clear()
+
+    def gather(self, number: int, index: int, count: int, codec: int,
+               flags: int, data: bytes, now: float) -> list:
+        """Repairing: a piece; every picture it made ready, in order, as
+        [(codec, key, picture)]: none while one before it is missing (asks
+        names what). A whole key frame goes at once, and what waited before
+        it is given up, not as a need for a key (the stream starts again
+        from it). 22.0 (F): a parity piece (VIDEO_PARITY: `index` its
+        group) is kept with its picture, of which it may be the first heard
+        (it says how many pieces); a group with one piece missing and its
+        parity come has that piece rebuilt (_rebuild). In the stream's
+        order a picture's parity comes after its last piece."""
+        self.heard = now
+        if flags & VIDEO_PARITY:
+            self._parity_at = now   # 22.0 (F): parity comes (asks waits)
+        if (self.done is not None and number <= self.done) or \
+                not 0 <= index < count:
+            return []
+        if count > VIDEO_MAX_PIECES:            # 21.1's, as put
+            self._drop(number)
+            return []
+        parity = None
+        if flags & VIDEO_PARITY:                # 22.0 (F)
+            parity = parity_read(index, count, data)
+            if parity is None:
+                return []
+        if self.done is None:                   # the stream starts here
+            self.done = number - 1
+        first = self.done + 1
+        if number - first >= self.HOLD_MOST or (
+                number not in self._open and
+                len(self._open) >= self.HOLD_MOST):
+            self._drop(number - 1)              # far behind: start again
+            first = number
+        for n in range(first, number + 1):      # not heard of yet: missing
+            if n not in self._open:
+                self._open[n] = _Held(now)
+        entry = self._open[number]
+        if entry.pieces is None:
+            entry.pieces, entry.codec = [None] * count, codec
+            if entry.asked_all:                 # asked for whole: all of it
+                self.counts.asked += count - 1
+                self.counts.missed += count - 1
+                entry.asked_upto = count
+        pieces = entry.pieces
+        if len(pieces) != count:
+            return []
+        if parity is not None:
+            if not self._keep_parity(entry, index, parity):
+                return []
+            entry.flags |= flags & VIDEO_KEY
+            at, group = (number, count + index), index
+        else:
+            if pieces[index] is not None:
+                return []
+            pieces[index] = data
+            entry.flags |= flags
+            entry.got += 1
+            self.counts.known += 1
+            if index < entry.asked_upto:        # asked for, and come
+                self.counts.back += 1
+            at = (number, index)
+            group = index % entry.groups if entry.groups else None
+        if self._newest is None or at > self._newest:
+            self._newest = at
+            self._marks.append((now,) + at)
+            self._let_marks_go(now)
+        if group is not None:
+            self._rebuild(entry, group)
+        if not entry.whole:
+            return []
+        if entry.flags & VIDEO_KEY:
+            self._drop(number - 1, counted=False)
+        return self._ready()
+
+    def asks(self, now: float, rtt: float) -> list:
+        """Repairing: what to ask for now, oldest first, a run of missing
+        pieces as one entry (number, first, how many; a picture none of
+        which came: VNACK_ALL), VNACK_MOST at the most: what is missing
+        before the newest piece heard REORDER ago, and to the newest
+        picture's end once the stream has been quiet for TAIL. A picture is
+        asked for whole again after max(REASK, 1.5 rtt); while a key frame
+        is needed, only what may be one. A piece is counted the first time
+        it is asked for. 22.0 (F): while parity is coming (PARITY_FRESH),
+        the picture at the edge waits until the edge is past its last
+        parity piece, or another picture came after it: what its parity
+        rebuilds is then never asked for as well; nor is one piece of a
+        group whose parity came (_spared). 22.0 (G): and to the last
+        picture its sender told of (told), once the word is TAIL old; a
+        picture none of which came is asked for again 1.5 round trips
+        after it was asked for, not after it was last looked at."""
+        self._let_marks_go(now)
+        marks = self._marks
+        edge = None
+        if self._newest is not None and now - self.heard >= self.TAIL:
+            edge = (self._newest[0] + 1, 0)     # the newest picture's end too
+        elif marks and now - marks[0][0] >= self.REORDER:
+            edge = marks[0][1:]
+        told = self._told                       # 22.0 (G): sent, not heard
+        if told is not None and told[0] <= self.done:
+            told = self._told = None            # all of it done with
+        if told is not None and now - told[1] >= self.TAIL:
+            edge = max(edge or (0, 0), (told[0] + 1, 0))
+        if edge is None:
+            return []
+        again = max(self.REASK, 1.5 * rtt)
+        coming = self._parity_at is not None and \
+            now - self._parity_at < self.PARITY_FRESH
+        out: list = []
+        for number in sorted(n for n in self._open if n <= edge[0]):
+            entry = self._open[number]
+            if len(out) >= VNACK_MOST:
+                break
+            if entry.whole or (self.need_key and entry.pieces is not None
+                               and not entry.flags & VIDEO_KEY):
+                continue
+            if coming and number == edge[0] and not (
+                    entry.groups and
+                    edge[1] >= len(entry.pieces) + entry.groups - 1):
+                continue                        # its parity still to come
+            renew = now - entry.asked_at >= again
+            if entry.pieces is None:            # none of it has come
+                # 22.0 (G): its time runs from when it was asked for: at
+                # the edge it was taken for asked each time it was looked
+                # at (every ASK_EVERY while one waits), and the last
+                # picture told (told) was asked up to 1.5 round trips late
+                if number < edge[0] and renew:
+                    entry.asked_at = now
+                    out.append((number, 0, VNACK_ALL))
+                    if not entry.asked_all:
+                        entry.asked = entry.asked_all = True
+                        self.counts.asked += 1
+                        self.counts.missed += 1
+                continue
+            if renew:
+                entry.asked_at = now
+            pieces = entry.pieces
+            upto = len(pieces) if number < edge[0] else \
+                min(edge[1], len(pieces))       # (past its parity: all)
+            spared = self._spared(entry)        # 22.0 (F)
+            at = 0 if renew else entry.asked_upto
+            while at < upto and len(out) < VNACK_MOST:
+                if pieces[at] is not None or at in spared:
+                    if pieces[at] is None and at >= entry.asked_upto:
+                        self.counts.missed += 1     # spared: missed
+                    at += 1
+                    continue
+                end = at
+                while end < upto and pieces[end] is None and \
+                        end not in spared:
+                    end += 1
+                out.append((number, at, end - at))
+                first_time = max(0, end - max(at, entry.asked_upto))
+                self.counts.asked += first_time
+                self.counts.missed += first_time
+                entry.asked = True
+                at = end
+            entry.asked_upto = max(entry.asked_upto, at)
+        return out
+
+    @staticmethod
+    def _spared(entry: _Held) -> set:
+        """22.0 (F): the pieces asks leaves out: of each group whose parity
+        came and that still misses some (two or more: one alone is rebuilt
+        at once), the last one missing, which the parity rebuilds once
+        the others are back. Asked for as well, it would come twice."""
+        spared = set()
+        if entry.parity:
+            pieces = entry.pieces
+            for group in entry.parity:
+                missing = [i for i in range(group, len(pieces), entry.groups)
+                           if pieces[i] is None]
+                if missing:
+                    spared.add(missing[-1])
+        return spared
+
+    @staticmethod
+    def _keep_parity(entry: _Held, group: int, parity: tuple) -> bool:
+        """22.0 (F): a parity piece kept with its picture (parity_read's
+        tuple); False for one heard before, or one whose groups or last
+        piece's length are not as the picture's other parity says."""
+        groups, last, xor = parity
+        if entry.groups and (groups, last) != (entry.groups, entry.last):
+            return False
+        if entry.parity is None:
+            entry.parity = {}
+        elif group in entry.parity:
+            return False
+        entry.groups, entry.last = groups, last
+        entry.parity[group] = xor
+        return True
+
+    def _rebuild(self, entry: _Held, group: int) -> None:
+        """22.0 (F): `group` of a picture with one piece missing, its parity
+        come: that piece rebuilt (parity_rebuild) and taken as if it had
+        come; counted known and missed (not from its first sending: the
+        sender goes on seeing the loss, and choosing its parity by it) and
+        rebuilt, not asked for."""
+        parity = entry.parity.get(group) if entry.parity else None
+        if parity is None:
+            return
+        pieces = entry.pieces
+        members = range(group, len(pieces), entry.groups)
+        missing = [i for i in members if pieces[i] is None]
+        if len(missing) != 1:
+            return
+        lost = missing[0]
+        length = VIDEO_PIECE_BYTES if lost < len(pieces) - 1 else entry.last
+        pieces[lost] = parity_rebuild(
+            parity, [pieces[i] for i in members if i != lost], length)
+        entry.got += 1
+        self.counts.known += 1
+        self.counts.rebuilt += 1
+        if lost >= entry.asked_upto:            # counted when asked for
+            self.counts.missed += 1
+
+    def _let_marks_go(self, now: float) -> None:
+        """The marks asks no longer needs let go: those before the newest
+        one made REORDER ago (its edge). From gather as well: a stream whose
+        pictures all come whole never waits, so asks is not called, and it
+        would keep one a piece for the whole call."""
+        marks = self._marks
+        while len(marks) > 1 and now - marks[1][0] >= self.REORDER:
+            marks.popleft()
+
+    def told(self, count: int, now: float) -> None:
+        """22.0 (G), repairing: its sender has sent `count` pictures of this
+        stream (PKT_MEDIA, each second; numbered from 0). Those not heard of
+        are missing: asked for whole once the word is TAIL old (it went
+        after them: they had their time), given up as any other. Nothing
+        heard yet, or a count not past what was (its numbers began again,
+        or the word is late): nothing. Nor more than HOLD_MOST past what was
+        handed on: such a count is another numbering's (a sender begun
+        again, the word crossing it on another way), and taken it would
+        pass this stream's numbers by; a loss that large a stream that goes
+        on finds itself (gather)."""
+        if not self.repair or self.done is None:
+            return
+        newest = max(self._open, default=self.done)
+        upto = count - 1
+        if upto <= newest or upto - self.done > self.HOLD_MOST:
+            return
+        for number in range(newest + 1, upto + 1):
+            self._open[number] = _Held(now)
+        self._told = (upto, now)
+
+    def expire_held(self, now: float, rtt: float) -> list:
+        """Repairing: a picture missing for longer than four round trips
+        and 0.2 s (GIVE_UP_LEAST to GIVE_UP_MOST) is given up, with all
+        before it, and a key frame needed (as put gives one up); the
+        pictures that made ready behind it, skipped until one comes."""
+        limit = min(self.GIVE_UP_MOST, max(self.GIVE_UP_LEAST,
+                                           4 * rtt + 0.2))
+        stale = [n for n, e in self._open.items()
+                 if not e.whole and now - e.since > limit]
+        if not stale:
+            return []
+        self._drop(max(stale))
+        return self._ready()
+
+    def _ready(self) -> list:
+        """The whole pictures next in order, handed on; one that needs the
+        key frame still to come is skipped, as put skips it."""
+        out = []
+        while True:
+            entry = self._open.get(self.done + 1)
+            if entry is None or not entry.whole:
+                break
+            del self._open[self.done + 1]
+            self.done += 1
+            key = bool(entry.flags & VIDEO_KEY)
+            if self.need_key and not key:
+                self.skipped += 1
+                continue
+            self.need_key = False
+            self.whole += 1
+            out.append((entry.codec, key, b"".join(entry.pieces)))
+        return out
+
+    def _drop(self, upto: int, counted: bool = True) -> None:
+        """_give_up, repairing: the pieces of what is given up that never
+        came are counted (known; and missed, but for those asked for, which
+        were counted then), and each picture asked for and given up towards
+        REPAIR_PROOF."""
+        for n in [n for n in self._open if n <= upto]:
+            entry = self._open[n]
+            if entry.pieces is None:
+                self.counts.known += 1
+                self.counts.missed += not entry.asked_all
+            else:
+                self.counts.known += len(entry.pieces) - entry.got
+                self.counts.missed += \
+                    entry.pieces[entry.asked_upto:].count(None)
+            if counted and entry.asked:
+                self.counts.unanswered += 1
+        self._give_up(upto, counted)
 
 
 # ---- 17.0: recording a call (F13) --------------------------------------------
@@ -13484,11 +14830,35 @@ class FfmpegEncoder:
         self.ctx = None
 
 
+#: 22.0: a computer hands a call's picture to its tile as the decoder's own
+#: rows (I420), for the graphics chip to colour and scale as a phone's are
+#: (YuvPicture), where the tile shows it at this share of its size or more.
+#: Before, FFmpeg made RGB of every picture at the tile's size on the
+#: decoder's thread: twice the bytes, and each pixel's sums. Measured
+#: (desktop/bench_picture.py, a tile of the picture's size), that thread
+#: took 10.4 ms a picture at 2560x1440 and 26.5 at 3840x2160, now 5.7 and
+#: 11.4; the copy to the chip took 7.7 and 13.7 ms, now 0.9 and 1.6. A
+#: smaller tile is still handed RGB at its own size, as before: fewer
+#: bytes; and shrunk to half or less, FFmpeg's scaling keeps what the
+#: chip's would skip.
+VIDEO_ROWS_FROM = 0.75
+#: ...and only a picture the chip colours as FFmpeg does: 8 bits, 4:2:0,
+#: BT.601's sums and studio range (YUV_SHADER's), or nothing said of them
+#: (FFmpeg's AVColorSpace unspecified, BT.470 BG, SMPTE 170M; AVColorRange
+#: unspecified, MPEG). A screen x264 coded says nothing; another (a
+#: phone's camera may say BT.709, or full range) is made RGB as before.
+_ROWS_SPACES, _ROWS_RANGES = (2, 5, 6), (0, 1)
+
+
 class FfmpegDecoder:
     """One stream decoded by FFmpeg; each picture scaled to where it is
-    drawn (video_fit), as RGB rows for a texture."""
+    drawn (video_fit), as RGB rows for a texture. 22.0: a call's (`rows`,
+    ffmpeg_call_decoder) hands a picture drawn near its own size as the
+    decoder's own rows instead (rows_drawable, i420_rows), as a phone's
+    call decoder does; the call's tile has the chip colour them
+    (CallVideo._draw_rows)."""
 
-    def __init__(self, codec: str) -> None:
+    def __init__(self, codec: str, rows: bool = False) -> None:
         av = _pyav()
         for name in _FFMPEG_DECODERS[codec]:
             try:
@@ -13499,24 +14869,94 @@ class FfmpegDecoder:
         else:
             raise RuntimeError(f"no {codec} decoder")
         self.ctx.thread_type = "SLICE"       # frame threads add delay
-        self.codec, self._av = codec, av
+        self.codec, self.rows, self._av = codec, rows, av
 
     def decode(self, data: bytes, box: Optional[tuple],
                fill: bool) -> Optional[tuple]:
-        """(rgb, width, height, "rgb") of the last picture `data` made,
-        None when it made none (or `box` is None: decoded, not drawn).
-        Raises on a damaged picture: the caller asks for a key frame."""
+        """(rgb, width, height, "rgb") of the last picture `data` made, or
+        (22.0, `rows`) its own rows, (rows, width, height, "i420"); None
+        when it made none (or `box` is None: decoded, not drawn). Raises
+        on a damaged picture: the caller asks for a key frame."""
         frames = self.ctx.decode(self._av.Packet(data))
         if not frames or box is None:
             return None
         frame = frames[-1]
         w, h = video_fit(frame.width, frame.height, box[0], box[1], fill)
-        plane = frame.reformat(w, h, "rgb24").planes[0]
-        rgb, row = bytes(plane), w * 3
-        if plane.line_size != row:
-            step = plane.line_size
-            rgb = b"".join(rgb[r * step:r * step + row] for r in range(h))
-        return rgb, w, h, "rgb"
+        if self.rows and rows_drawable(frame, w):
+            return i420_rows(frame), frame.width, frame.height, "i420"
+        return frame_rgb(frame, w, h)
+
+
+def ffmpeg_call_decoder(codec: str) -> FfmpegDecoder:
+    """A call's decoder on a computer (22.0): a picture drawn near its own
+    size as its own rows, for the call's tiles (CallVideo._draw_rows)."""
+    return FfmpegDecoder(codec, rows=True)
+
+
+def rows_drawable(frame, width: int) -> bool:
+    """22.0: whether a decoded picture its tile shows `width` pixels wide
+    is handed on as its own rows: drawn at VIDEO_ROWS_FROM of its size or
+    more, by a chip that has proved it draws rows (YuvPicture.usable True;
+    unknown: not yet), and I420 of an even size that the chip colours as
+    FFmpeg would (_ROWS_SPACES). An older PyAV says nothing of a picture's
+    colours (as unspecified)."""
+    return YuvPicture.usable is True and \
+        width >= frame.width * VIDEO_ROWS_FROM and \
+        frame.format.name == "yuv420p" and \
+        not frame.width % 2 and not frame.height % 2 and \
+        getattr(frame, "colorspace", 2) in _ROWS_SPACES and \
+        getattr(frame, "color_range", 0) in _ROWS_RANGES
+
+
+def i420_rows(frame) -> bytes:
+    """22.0: a decoded picture (yuv420p) as YuvPicture draws it, as
+    VideoCall.i420 packs a phone's: every row of Y, then for each two rows
+    one row of U beside one of V, without what FFmpeg pads each row with
+    (its line size). Slices of its planes joined: each byte copied once,
+    the cheapest of the ways bench_picture.py measures."""
+    y, u, v = frame.planes
+    w, h, half = frame.width, frame.height, frame.width // 2
+    ys, us, vs = y.line_size, u.line_size, v.line_size
+    ym, um, vm = memoryview(y), memoryview(u), memoryview(v)
+    parts = [ym[:w * h]] if ys == w else \
+        [ym[r * ys:r * ys + w] for r in range(h)]
+    for r in range(h // 2):
+        parts += (um[r * us:r * us + half], vm[r * vs:r * vs + half])
+    return b"".join(parts)
+
+
+def frame_rgb(frame, width: int, height: int) -> tuple:
+    """A decoded picture scaled to width × height by FFmpeg, as RGB rows
+    for a texture, without what FFmpeg pads each row with: (rgb, width,
+    height, "rgb")."""
+    plane = frame.reformat(width, height, "rgb24").planes[0]
+    rgb, row = bytes(plane), width * 3
+    if plane.line_size != row:
+        step = plane.line_size
+        rgb = b"".join(rgb[r * step:r * step + row] for r in range(height))
+    return rgb, width, height, "rgb"
+
+
+def picture_rgb(picture: tuple, box: tuple) -> Optional[tuple]:
+    """(rgb, w, h) of a picture as a call's receiver keeps it (data, w, h,
+    fmt), for what reads its colours (a call's recording): RGB rows as
+    they are; 22.0, a computer's decoder's own rows made RGB by FFmpeg,
+    whole inside `box` (video_fit). None for any other."""
+    data, w, h, fmt = picture
+    if fmt == "rgb":
+        return data, w, h
+    av = _pyav()
+    if fmt != "i420" or av is None:
+        return None
+    frame = av.VideoFrame(w, h, "yuv420p")
+    y, u, v = frame.planes
+    under, half, rows = w * h, w // 2, memoryview(data)
+    y.update(_rows_padded(data[:under], w, y.line_size, h))
+    for plane, at in ((u, under), (v, under + half)):
+        tight = b"".join(rows[at + r * w:at + r * w + half]
+                         for r in range(h // 2))
+        plane.update(_rows_padded(tight, half, plane.line_size, h // 2))
+    return frame_rgb(frame, *video_fit(w, h, box[0], box[1], False))[:3]
 
 
 # ---- where pictures come from (computers) ------------------------------------
@@ -13783,6 +15223,18 @@ def frame_signature(frame) -> int:
     return sig
 
 
+def capture_words(frame) -> Optional[list]:
+    """22.0 (E): a capture's planes as numpy's arrays of 8-byte words (of
+    bytes, where a plane's size is not a whole number of words), no copy,
+    to compare with another capture's every byte; None without numpy."""
+    try:
+        import numpy as np                             # type: ignore
+    except ImportError:
+        return None
+    return [np.frombuffer(plane, np.uint64 if plane.buffer_size % 8 == 0
+                          else np.uint8) for plane in frame.planes]
+
+
 class FfmpegVideoCoder:
     """A computer's camera or screen coded at the sizes a call wants: one
     VideoCapture, an FfmpegEncoder a size. A phone's is
@@ -13804,6 +15256,14 @@ class FfmpegVideoCoder:
         self._preview: Optional[tuple] = None
         self._preview_box: Optional[tuple] = None
         self.pointer = self._pointer_wanted = True    # 21.1 (CURSOR30)
+        # 22.0 (E): a screen's looks: the capture looked at last (_changed),
+        # its changes seen, when it last changed, when it was looked at,
+        # when input last came (input_came), and the wait input cuts short.
+        self._last = None
+        self._changes = 0
+        self._changed_at = self._looked_at = time.monotonic()
+        self._input_at = 0.0
+        self._woken = threading.Event()
 
     @property
     def error(self) -> str:
@@ -13880,6 +15340,43 @@ class FfmpegVideoCoder:
             self._keys |= {layer} if layer is not None else \
                 {p[0] for p in self.plan}
 
+    def input_came(self) -> None:
+        """22.0 (E): input from the side controlling this screen was done
+        here (CallEngine.on_input, on the engine's thread): looked at at the
+        plan's rate again at once."""
+        self._input_at = time.monotonic()
+        self._woken.set()
+
+    def _look_now(self) -> None:
+        """22.0 (E): a screen long still (unchanged SCREEN_STILL seconds, as
+        long without input) looked at SCREEN_STILL_RATE times a second: the
+        next look waited for here, input cutting the wait short; the
+        service's helper reads at that rate meanwhile."""
+        now = time.monotonic()
+        still = now - max(self._changed_at, self._input_at) >= SCREEN_STILL
+        if still:
+            self._woken.wait(max(0.0, self._looked_at +
+                                 1 / SCREEN_STILL_RATE - now))
+            self._woken.clear()
+            still = time.monotonic() - self._input_at >= SCREEN_STILL
+        if isinstance(self.capture, DeskCapture):
+            self.capture.set_still(still)
+
+    def _changed(self, frame) -> bool:
+        """22.0 (E): whether this capture of the screen differs from the
+        one looked at before it, every byte of every plane compared: the
+        two captures themselves where numpy is (1.3 ms for a 1,440-line
+        screen here), else their CRC-32s (frame_signature, 6.5 ms)."""
+        words = capture_words(frame)
+        if words is None:
+            last, self._last = self._last, frame_signature(frame)
+            return last != self._last
+        last, self._last = self._last, (frame, words)
+        if not isinstance(last, tuple) or len(last[1]) != len(words):
+            return True
+        import numpy as np                             # type: ignore
+        return not all(np.array_equal(a, b) for a, b in zip(last[1], words))
+
     def preview(self, box: tuple) -> Optional[tuple]:
         """This device's own picture at its tile's size, (serial, rgb, w,
         h, fmt): made by poll() while a call sends it, else here."""
@@ -13909,6 +15406,7 @@ class FfmpegVideoCoder:
             self._apply_pointer()
         if self.source.kind == "screen" and not self._closed:
             self._apply_rate()
+            self._look_now()
         got = self.capture.next_frame(self._serial, timeout)
         if got is None or self._closed:
             return []
@@ -13916,19 +15414,27 @@ class FfmpegVideoCoder:
         now = time.monotonic()
         with self._lock:
             plan, codec, keys = list(self.plan), self.codec, set(self._keys)
-        # 19.0.1 (MOBILE191): a screen is coded while it changes (by its
-        # signature) and SCREEN_SETTLE after, or when a key frame is owed;
-        # its own key frames every VIDEO_SCREEN_KEY_EVERY at most.
+        # 19.0.1 (MOBILE191): a screen is coded while it changes and
+        # SCREEN_SETTLE after (22.0: until sharp), or when a key frame is
+        # owed; its own key frames every VIDEO_SCREEN_KEY_EVERY at most.
         screen = self.source.kind == "screen"
-        sig = frame_signature(frame) if screen else None
+        if screen:
+            self._looked_at = now
+            if self._changed(frame):
+                self._changes += 1
+                self._changed_at = now
         every = VIDEO_SCREEN_KEY_EVERY if screen else VIDEO_KEY_EVERY
         out = []
         for layer, short, fps, kbps in plan:
             size = video_size(frame.width, frame.height, short,
                               SCREEN_LONGEST if screen else 0)
             if screen and min(size) < short:    # 21.2: a smaller screen
-                kbps = kbps * screen_steps(min(size), fps)[0] // \
-                    screen_steps(short, fps)[0]  # than asked: its own bits
+                # than asked: its own bits. 22.0 (NATIVE32): each ceiling
+                # as planned (screen_top), else a 1440-line screen asked
+                # for 2160 (its top held to SCREEN_MOST) took 10.4 Mbit/s
+                # at the most, not its own 12.3
+                kbps = kbps * screen_top(min(size), fps, codec) // \
+                    screen_top(short, fps, codec)
             held = self._coders.get(layer)
             if held is None or held[0].size != size or \
                     held[0].codec != codec or held[0].fps != fps:
@@ -13939,17 +15445,24 @@ class FfmpegVideoCoder:
             if now < due - 0.25 / fps:            # this size's own rate
                 continue
             key = key_at is None or layer in keys
-            if sig is not None:
-                if sig != held[5]:
-                    held[6] = now                 # changed: it settles now
-                elif not key and now - held[6] > SCREEN_SETTLE:
-                    continue                      # still, and sharp: nothing
+            still = screen and held[5] == self._changes
+            if screen and not still:
+                held[6], held[8], held[9] = now, None, 0  # it settles now
+            elif screen and not key and (held[9] >= SCREEN_SHARP or
+                                         now - held[6] > SCREEN_SETTLE):
+                continue                          # still, and sharp: nothing
             held[1] = max(due + 1 / fps, now - 0.5 / fps)
             coder.set_kbps(kbps)
             key = key or now - key_at >= every
             try:
                 coded = coder.encode(frame, key)
             except Exception as exc:
+                if self._closed:
+                    # 22.0: stopped while this picture was coded (close()
+                    # put the coder away under it): the share's end, not a
+                    # fault. It was logged as one at every session's end,
+                    # and a chip's coder marked as failing.
+                    return []
                 log.warning("video: coding failed (%s): %s", coder.name, exc)
                 if _hardware_coder(coder.name):  # 19.0: not that one again
                     _VIDEO_CAN.setdefault("bad", set()).add(coder.name)
@@ -13958,7 +15471,9 @@ class FfmpegVideoCoder:
             if key:
                 with self._lock:
                     self._keys.discard(layer)
-            held[5] = sig
+            if screen:
+                self._sharpened(held, size, coded, still)
+                held[5] = self._changes
             for data, is_key in coded:
                 if is_key:
                     held[2] = now
@@ -13989,8 +15504,11 @@ class FfmpegVideoCoder:
               kbps: int, now: float, preset: Optional[int] = None
               ) -> Optional[list]:
         """A size's coder: [encoder, due, key at, busy since, idle since,
-        the signature of the screen it coded last and when that screen last
-        changed (19.0.1)]. 19.0: x264
+        the screen's changes as it coded it last and when the screen last
+        changed for it (19.0.1; 22.0: counted, not signed), pictures owed a
+        key frame (21.1), and (22.0) the bytes of its last picture coded
+        while the screen stood still and how many in a row came out that
+        size (_sharpened)]. 19.0: x264
         starts at the setting this computer last kept for the same size and
         rate (X264_PRESETS)."""
         known = _VIDEO_CAN.setdefault("x264", {})
@@ -14004,8 +15522,24 @@ class FfmpegVideoCoder:
             log.warning("video: no coder for %s: %s", size, exc)
             return None
         held = self._coders[layer] = [encoder, now, None, None, None, None,
-                                      now, None]
+                                      now, None, None, 0]
         return held
+
+    @staticmethod
+    def _sharpened(held: list, size: tuple, coded: list,
+                   still: bool) -> None:
+        """22.0 (E): a picture coded while the screen stood still (`still`),
+        the size of the one before it and a trifle (SCREEN_TRIFLE): x264
+        has nothing left to sharpen, and after SCREEN_SHARP of them in a
+        row poll codes no more till the screen changes (held[9] counts
+        them, held[8] is the last one's size)."""
+        bytes_ = sum(len(data) for data, _key in coded)
+        base, each = SCREEN_TRIFLE
+        trifle = bytes_ <= base + each * ((size[0] + 15) // 16) * \
+            ((size[1] + 15) // 16)
+        held[9] = held[9] + 1 if still and trifle and bytes_ == held[8] \
+            else 0
+        held[8] = bytes_ if still else None
 
     #: 21.1: pictures a coder may hand out once asked for a key frame,
     #: none of them one, before it is taken to make none: room for a coder
@@ -14038,6 +15572,21 @@ class FfmpegVideoCoder:
         self._coders.pop(layer, None)
         coder.close()
         return True
+
+    def put_aside(self, layer: int) -> None:
+        """22.0 (T): this size's coder made two pictures running larger than
+        a receiver takes (VideoSender._refused): a chip's is put aside, as
+        one that makes no key frame is (_owes_key), and the next poll makes
+        another. x264 keeps to its VBV: its ceiling coming down is enough.
+        (The sending thread, as poll.)"""
+        held = self._coders.get(layer)
+        if held is None or held[0].name == "libx264":
+            return
+        log.warning("video: %s made pictures too large to send: another "
+                    "coder from now on", held[0].name)
+        _VIDEO_CAN.setdefault("bad", set()).add(held[0].name)
+        self._coders.pop(layer, None)
+        held[0].close()
 
     def _pace(self, layer: int, held: list, now: float) -> None:
         """19.0 (V2): x264's setting kept to what this computer codes in
@@ -14088,26 +15637,148 @@ class FfmpegVideoCoder:
         """Stopped (any thread; a poll under way ends with nothing)."""
         self._closed = True
         self.capture.stop()
+        self._woken.set()                   # 22.0 (E): a look waited for
+        self._last = None
         with self._lock:
             coders, self._coders = list(self._coders.values()), {}
         for held in coders:
             held[0].close()
 
 
+class PieceBucket:
+    """21.2.2's pacing of a picture's pieces (VideoSender._pace) as a class
+    of its own, a token bucket: `burst` bytes may go at once, then no
+    faster than the rate each call gives (bytes a second). 22.0 (T): the
+    pieces a 1-to-1 call sends again go through one of their own
+    (CallEngine._send_repairs), on the same rule."""
+
+    def __init__(self, burst: int) -> None:
+        self.burst, self.room, self.at = burst, float(burst), time.monotonic()
+
+    def wait(self, size: int, rate: float, now: float) -> float:
+        """`size` bytes taken: how long until they may go (0.0: at once),
+        for a thread that waits (VideoSender's)."""
+        self.room = min(self.burst, self.room + (now - self.at) * rate) - size
+        self.at = now
+        return -self.room / rate if self.room < 0 else 0.0
+
+    def ready(self, size: int, rate: float, now: float) -> bool:
+        """Whether `size` bytes may go now, taken if so: for a thread that
+        never waits (a call's engine), which tries again later."""
+        self.room = min(self.burst, self.room + (now - self.at) * rate)
+        self.at = now
+        if self.room < size:
+            return False
+        self.room -= size
+        return True
+
+
+class KeptPieces:
+    """22.0 (T): the pieces a 1-to-1 call sent of one track's pictures,
+    kept VIDEO_KEEP seconds and VIDEO_KEEP_BYTES at the most, so that one
+    asked for can be sent again. A VideoSender's thread keeps them (through
+    the engine's emit); the engine's thread looks them up (again); a lock
+    between the two. 22.0 (G): let go when the way did not carry them
+    (forget)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # number -> [when, the payloads, each sent at, each sent again]
+        self._pictures: "OrderedDict" = OrderedDict()
+        self._bytes = 0
+        self._newest = -1               # the newest picture sent
+        self._forgot = -1               # 22.0 (G): let go up to this one
+
+    def keep(self, number: int, index: int, count: int, payload: bytes,
+             now: float) -> None:
+        with self._lock:
+            if number < self._newest:   # its sender started again, from 0
+                self._clear()
+            entry = self._pictures.get(number)
+            if entry is None:
+                entry = self._pictures[number] = [now, [None] * count,
+                                                  [now] * count, [0] * count]
+            if index < len(entry[1]) and entry[1][index] is None:
+                entry[1][index] = payload
+                entry[2][index] = now
+                self._bytes += len(payload)
+            self._newest = number
+            while self._pictures and (
+                    self._bytes > VIDEO_KEEP_BYTES or
+                    now - next(iter(self._pictures.values()))[0] >
+                    VIDEO_KEEP):
+                _number, old = self._pictures.popitem(last=False)
+                self._bytes -= sum(len(p) for p in old[1] if p is not None)
+
+    def again(self, entries: list, now: float, gap: float) -> tuple:
+        """The pieces asked for (entries as PKT_VNACK's) to send again now:
+        kept, sent again fewer than VIDEO_RESENDS times, and not within
+        `gap` seconds of their last sending; VIDEO_MAX_PIECES looked at the
+        most. (payloads, whether one asked for is no longer kept: its
+        picture is older than what is kept, so a key frame is the way.)"""
+        out, gone, looked = [], False, 0
+        with self._lock:
+            for number, first, count in entries:
+                if number > self._newest or number <= self._forgot:
+                    continue                # not sent yet, or let go
+                entry = self._pictures.get(number)
+                if entry is None:
+                    gone = True
+                    continue
+                payloads, sent, again = entry[1], entry[2], entry[3]
+                last = len(payloads) if count == VNACK_ALL else \
+                    min(len(payloads), first + count)
+                for i in range(first, last):
+                    looked += 1
+                    if looked > VIDEO_MAX_PIECES:
+                        return out, gone
+                    if payloads[i] is None or again[i] >= VIDEO_RESENDS or \
+                            now - sent[i] < gap:
+                        continue            # not sent yet, or enough
+                    again[i] += 1
+                    sent[i] = now
+                    out.append(payloads[i])
+        return out, gone
+
+    def clear(self) -> None:
+        with self._lock:
+            self._clear()
+
+    def forget(self) -> None:
+        """22.0 (G): what was sent so far let go, and asked for from now
+        neither sent again nor taken for gone (gone makes a key frame): the
+        way did not carry it, and a key frame has been made instead
+        (CallEngine._start_again)."""
+        with self._lock:
+            self._pictures.clear()
+            self._bytes, self._forgot = 0, self._newest
+
+    def _clear(self) -> None:
+        self._pictures.clear()
+        self._bytes, self._newest, self._forgot = 0, -1, -1
+
+
 class VideoSender(threading.Thread):
     """This device's camera or screen in a call (17.0), on a thread of its
     own: every picture its coder makes is numbered, cut into pieces and
     handed to `emit(layer, flags, payload)`, which seals and sends them
-    (RoomEngine.send_video, CallEngine.send_video)."""
+    (RoomEngine.send_video, CallEngine.send_video). 22.0 (T): an emit that
+    returns False refuses the picture whole (a 1-to-1 call's, larger than
+    the other side takes), and none of it is sent (_refused). 22.0 (F):
+    `parity()`, a 1-to-1 call's (CallEngine.video_parity; a room gives
+    none), says for each picture how many pieces a group is for one parity
+    piece (0: none); they follow its pieces, through the same pace."""
 
-    def __init__(self, track: str, coder, emit: Callable) -> None:
+    def __init__(self, track: str, coder, emit: Callable,
+                 parity: Optional[Callable] = None) -> None:
         super().__init__(daemon=True, name=f"fext-video-{track}")
         self.track, self.coder, self.emit = track, coder, emit
+        self.parity = parity
         self._numbers: dict = {}            # layer -> its next picture
         self._halt = threading.Event()
         self.pictures = self.bytes = 0
-        self._room = float(VIDEO_BURST * VIDEO_PIECE_BYTES)   # 21.2.2: _pace
-        self._at = time.monotonic()
+        self._bucket = PieceBucket(VIDEO_BURST * VIDEO_PIECE_BYTES)  # _pace
+        self._refusals: dict = {}           # 22.0: layer -> refused running
 
     def run(self) -> None:
         try:
@@ -14123,30 +15794,55 @@ class VideoSender(threading.Thread):
             pieces = video_pieces(data)
             flags = layer | (VIDEO_KEY if key else 0)
             cid = VIDEO_CODEC_IDS[codec]
+            refused = False
             for i, piece in enumerate(pieces):
                 self._pace(len(piece))
-                self.emit(layer, flags | (VIDEO_START if i == 0 else 0),
-                          _VIDEO_PIECE.pack(cid, flags, number, i,
-                                            len(pieces)) + piece)
+                refused = self.emit(
+                    layer, flags | (VIDEO_START if i == 0 else 0),
+                    _VIDEO_PIECE.pack(cid, flags, number, i,
+                                      len(pieces)) + piece) is False
+                if refused:
+                    break
+            if refused:
+                self._refused(layer, number)
+                continue
+            size = self.parity() if self.parity is not None else 0
+            if size:                                    # 22.0 (F)
+                for group, parity in enumerate(parity_pieces(pieces, size)):
+                    self._pace(len(parity))
+                    self.emit(layer, flags | VIDEO_PARITY, _VIDEO_PIECE.pack(
+                        cid, flags | VIDEO_PARITY, number, group,
+                        len(pieces)) + parity)
+            self._refusals.pop(layer, None)
             self.pictures += 1
             self.bytes += len(data)
+
+    def _refused(self, layer: int, number: int) -> None:
+        """22.0 (T): a picture refused whole (more pieces than a receiver
+        takes, VIDEO_MAX_PIECES): its number goes to the next picture, the
+        coder is asked for a key frame (the next must be one), and a chip's
+        coder that did it twice running is put aside (put_aside)."""
+        self._numbers[layer] = number
+        self.coder.ask_key(layer)
+        running = self._refusals[layer] = self._refusals.get(layer, 0) + 1
+        put_aside = getattr(self.coder, "put_aside", None)
+        if running >= 2 and put_aside is not None:
+            self._refusals[layer] = 0
+            put_aside(layer)
 
     def _pace(self, size: int) -> None:
         """21.2.2: VIDEO_BURST pieces at once, then no faster than
         VIDEO_PACE times what the coder's plan sends a second (a token
-        bucket), so that a large picture comes over whole. A picture of a
-        quarter of a second's bits (the screen's SCREEN_VBV) takes a sixth
-        of one; typing's small pictures are never held."""
+        bucket, PieceBucket), so that a large picture comes over whole. A
+        picture of a quarter of a second's bits (the screen's SCREEN_VBV)
+        takes a sixth of one; typing's small pictures are never held."""
         rate = sum(p[-1] for p in getattr(self.coder, "plan", None) or [])
         if rate <= 0:
             return
         rate *= 125 * VIDEO_PACE                     # kbit/s to bytes/s
-        now = time.monotonic()
-        self._room = min(VIDEO_BURST * VIDEO_PIECE_BYTES,
-                         self._room + (now - self._at) * rate) - size
-        self._at = now
-        if self._room < 0:
-            self._halt.wait(-self._room / rate)
+        wait = self._bucket.wait(size, rate, time.monotonic())
+        if wait:
+            self._halt.wait(wait)
 
     def stop(self) -> None:
         self._halt.set()
@@ -14183,7 +15879,7 @@ class VideoReceiver(threading.Thread):
         self.ease, self.skips = 1, 0
         self._strain: dict = {}     # (who, track) -> when it was let go
         self._decoder = decoder or (android_call_decoder if IS_ANDROID
-                                    else FfmpegDecoder)
+                                    else ffmpeg_call_decoder)     # 22.0
         self._inbox: "queue.Queue" = queue.Queue(maxsize=4000)
         self._streams: dict = {}    # (who, track, layer) -> VideoAssembler
         self._current: dict = {}    # (who, track) -> the layer heard last
@@ -14198,6 +15894,15 @@ class VideoReceiver(threading.Thread):
         self._halt = threading.Event()
         self.pictures = 0
         self.late = 0               # ...of them, too late to draw (18.2)
+        # 22.0 (T): a 1-to-1 call's engine says (from its thread) whose
+        # pictures are repaired and how to ask them (repair_for), and the
+        # way's round trip (rtt, seconds). The rest is this thread's: it
+        # asks every ASK_EVERY while a stream that repairs waits (_repair).
+        self.rtt = 0.0
+        self._askers: dict = {}     # who -> ask(track, entries)
+        self._counts: dict = {}     # who -> PieceCounts
+        self.unrepaired: set = set()   # who: no piece asked for came back
+        self._waiting = False       # a stream that repairs waits for one
 
     # ---- from other threads -------------------------------------------------
     def put(self, who, track: str, payload: bytes) -> None:
@@ -14225,6 +15930,29 @@ class VideoReceiver(threading.Thread):
         streams = list(self._streams.values())
         return sum(s.whole for s in streams), sum(s.lost for s in streams)
 
+    def repair_for(self, who, ask: Optional[Callable]) -> None:
+        """22.0 (T): `who` sends pieces again when asked: `ask(track,
+        entries)` asks them (called on this receiver's thread); None: no
+        longer. From a 1-to-1 call's engine, as both sides' media states
+        say (never in a room). Each stream follows at its next piece."""
+        if ask is None:
+            self._askers.pop(who, None)
+        else:
+            self._askers[who] = ask
+
+    def pieces(self, who) -> PieceCounts:
+        """22.0 (T): how `who`'s pictures came, since the call began."""
+        return self._counts.setdefault(who, PieceCounts())
+
+    def told(self, who, track: str, count: int) -> None:
+        """22.0 (G): `who` has sent `count` pictures of `track` (their
+        PKT_MEDIA, from the engine's thread): taken on this receiver's
+        thread in turn with the pieces, which it came after (_told)."""
+        try:
+            self._inbox.put_nowait((who, track, count, time.monotonic()))
+        except queue.Full:
+            pass
+
     def forget(self, who) -> None:
         self._inbox.put((who, None, b"", time.monotonic()))
 
@@ -14238,18 +15966,28 @@ class VideoReceiver(threading.Thread):
         finally:
             leave_jvm()             # 18.1: a phone's decoders are Java's
 
+    #: 22.0 (T): while a stream that repairs waits for a piece, it is
+    #: looked at this often (VideoAssembler.asks; its REORDER).
+    ASK_EVERY = 0.01
+
     def _receive(self) -> None:
-        checked = 0.0
+        checked = repaired = 0.0
         while not self._halt.is_set():
             try:
-                who, track, payload, came = self._inbox.get(timeout=0.1)
+                who, track, payload, came = self._inbox.get(
+                    timeout=self.ASK_EVERY if self._waiting else 0.1)
             except queue.Empty:
                 who = None
             now = time.monotonic()
             if who is not None and track is None:
                 self._drop(who)
+            elif who is not None and isinstance(payload, int):
+                self._told(who, track, payload, now)      # 22.0 (G)
             elif who is not None:
                 self._piece(who, track, payload, now, now - came)
+            if self._waiting and now - repaired >= self.ASK_EVERY:
+                repaired = now
+                self._repair(now)
             if now - checked >= 0.1:
                 checked = now
                 self._check(now)
@@ -14271,8 +16009,22 @@ class VideoReceiver(threading.Thread):
         stream = self._streams.get((who, track, layer))
         if stream is None or (now - stream.heard > 2.0 and
                               not stream.follows(number)):
-            stream = self._streams[(who, track, layer)] = VideoAssembler()
+            stream = self._streams[(who, track, layer)] = VideoAssembler(
+                counts=self.pieces(who))
         self._current[(who, track)] = layer
+        # 22.0 (T): a sender that repairs: what is missing is asked for
+        stream.set_repair(who in self._askers and who not in self.unrepaired)
+        if stream.repair:
+            ready = stream.gather(number, index, count, cid, flags,
+                                  payload[_VIDEO_PIECE.size:], now)
+            if ready:
+                self._hand_on(who, track, ready, behind)
+            elif stream.wants_key and not stream.key_coming:
+                self._ask(who, track, layer, now)
+            self._waiting = self._waiting or stream.waiting
+            return
+        if flags & VIDEO_PARITY:
+            return       # 22.0 (F): never a picture's piece to 21.2.2's put
         got = stream.put(number, index, count, cid, flags,
                          payload[_VIDEO_PIECE.size:], now)
         if got is not None:
@@ -14281,6 +16033,73 @@ class VideoReceiver(threading.Thread):
             self._decode(who, track, codec, got[2], late)
         elif stream.wants_key:
             self._ask(who, track, layer, now)
+
+    def _hand_on(self, who, track: str, ready: list, behind: float) -> None:
+        """22.0 (T): the pictures a stream that repairs made ready together,
+        in order: all but the last decoded and not drawn (late: catching up
+        costs decoding only), the last drawn unless it is late itself."""
+        for n, (cid, _key, data) in enumerate(ready):
+            codec = next(c for c, i in VIDEO_CODEC_IDS.items() if i == cid)
+            late = n < len(ready) - 1 or behind > VIDEO_LATE
+            self.late += late
+            self._decode(who, track, codec, data, late)
+
+    def _repair(self, now: float) -> None:
+        """22.0 (T), every ASK_EVERY while one waits: each stream that
+        repairs gives up what it has waited for too long and asks for what
+        is missing (VideoAssembler); one whose asks proved unanswered asks
+        no more (_unanswered)."""
+        waiting = False
+        for (who, track, layer), stream in list(self._streams.items()):
+            if not stream.repair:
+                continue
+            self._hand_on(who, track, stream.expire_held(now, self.rtt), 0.0)
+            if stream.unheard:
+                self._unanswered(who)
+                continue
+            entries = stream.asks(now, self.rtt)
+            ask = self._askers.get(who)
+            if entries and ask is not None:
+                try:
+                    ask(track, entries)
+                except Exception:
+                    log.exception("video: asking for pieces failed")
+            if stream.wants_key and not stream.key_coming and \
+                    self._current.get((who, track)) == layer:
+                self._ask(who, track, layer, now)
+            waiting = waiting or stream.waiting
+        self._waiting = waiting
+
+    def _told(self, who, track: str, count: int, now: float) -> None:
+        """22.0 (G): (who, track)'s stream, the layer drawn, told how many
+        pictures were sent: one that repairs takes those not heard of for
+        missing (VideoAssembler.told). Others: nothing."""
+        stream = self._streams.get((who, track,
+                                    self._current.get((who, track), 0)))
+        if stream is not None and stream.repair:
+            stream.told(count, now)
+            self._waiting = self._waiting or stream.waiting
+
+    def _picture_coming(self, key: tuple) -> bool:
+        """22.0 (T): (who, track)'s stream repairs and waits for a piece:
+        its picture is on its way (a first key frame over a slow upload
+        takes seconds), and asking for another would only add to the way."""
+        stream = self._streams.get(key + (self._current.get(key, 0),))
+        return stream is not None and stream.repair and stream.waiting
+
+    def _unanswered(self, who) -> None:
+        """22.0 (T): REPAIR_PROOF of `who`'s pictures asked for and given
+        up, and no piece ever came back (a way that drops PKT_VNACK): asked
+        for no more in this call, as 21.2.2 (said once; its engine stops
+        saying this side repairs, so they stop asking too)."""
+        if who in self.unrepaired:
+            return
+        self.unrepaired.add(who)
+        log.warning("video: no piece asked for came back: pictures are no "
+                    "longer repaired in this call")
+        for (w, _track, _layer), stream in list(self._streams.items()):
+            if w == who:
+                stream.set_repair(False)
 
     def _decode(self, who, track: str, codec: str, data: bytes,
                 late: bool = False) -> None:
@@ -14386,7 +16205,8 @@ class VideoReceiver(threading.Thread):
         for key, since in list(self._shown.items()):
             wait = self._waits.get(key, self.NOTHING_YET)
             if key not in self._decoded and now - since >= self.NOTHING_YET \
-                    and now - self._asked.get(key, 0.0) >= wait:
+                    and now - self._asked.get(key, 0.0) >= wait and \
+                    not self._picture_coming(key):
                 self._waits[key] = min(self.NOTHING_MOST, wait * 2)
                 self._ask(key[0], key[1], self._current.get(key, 0), now)
         for (who, track, layer), stream in list(self._streams.items()):
@@ -14395,9 +16215,10 @@ class VideoReceiver(threading.Thread):
                 continue
             if now - stream.heard > self.QUIET:     # still: nothing to ask
                 continue
-            stream.expire(now)
+            if not stream.repair:            # 22.0 (T): _repair's own
+                stream.expire(now)
             if stream.wants_key and self._current.get((who, track)) == layer \
-                    and now - stream.heard < 1.0:
+                    and now - stream.heard < 1.0 and not stream.key_coming:
                 self._ask(who, track, layer, now)
 
     def _drop(self, who) -> None:
@@ -14410,6 +16231,7 @@ class VideoReceiver(threading.Thread):
                 table.pop(key, None)
         for key in [k for k in list(self._decoded) if k[0] == who]:
             self._decoded.discard(key)
+        self._counts.pop(who, None)                      # 22.0
 
 
 # ---- phones: Android's own camera and coders (android/VideoCall.java) -------
@@ -14464,16 +16286,51 @@ class YuvPicture:
     worked out RGBA for every pixel of the tile and wrote it as text for
     Python to read back; that kept a phone to 360 lines. Now the rows are
     copied once, as bytes, and the chip does the colours and the scaling.
-    `usable` turns False for the session on a device whose chip refuses
-    the shader: decoders then give RGBA as before."""
+    22.0: a computer's too, where a tile shows a picture near its own size
+    (FfmpegDecoder's rows). `usable` turns False for the session on a
+    device whose chip refuses the shader: decoders then give RGBA (RGB on
+    a computer) as before. 22.0: a computer's starts unknown (None: RGB,
+    as 21.2.2) until its chip has proved itself, once a run (prove); a
+    phone's self-test proves its chip on every device run."""
 
-    usable = True
+    usable: Optional[bool] = True if IS_MOBILE else None
+
+    @classmethod
+    def prove(cls) -> None:
+        """22.0: a computer's `usable`, from unknown to whether its chip
+        draws pictures from their rows (rows_refused), once a run, on the
+        UI thread as a call's pictures are first set up (CallVideo); the
+        verdict logged. Nothing to prove without PyAV: no decoder hands
+        rows on."""
+        if cls.usable is not None or _pyav() is None:
+            return
+        try:
+            chip = glGetString(GL_RENDERER).decode("utf-8", "replace")
+        except Exception:
+            chip = "?"               # no name: its drawing alone decides
+        why = rows_refused(chip)
+        cls.usable = not why
+        if why:
+            log.info("video: pictures shown as RGB, not from their rows: "
+                     "%s (graphics chip: %s)", why, chip)
+        else:
+            log.info("video: pictures near their size shown from their rows "
+                     "(graphics chip: %s)", chip)
 
     def __init__(self, width: int, height: int) -> None:
         self.size = (width, height)
         tall = height * 3 // 2
         self._rows = Texture.create(size=(width, tall), colorfmt="luminance")
         self._rows.flip_vertical()          # its first row is the top one
+        if not IS_MOBILE:
+            # 22.0: a computer's U and V each read for its two by two
+            # pixels, as FFmpeg made RGB of them, so that a picture is
+            # coloured as it was before. Blended between them, as a
+            # phone's are, a desktop came out 37.8 dB from FFmpeg's RGB
+            # (a pixel 114 of 255 apart); read so, 44.5 (3 apart:
+            # bench_picture.py). Y is read at its own pixels either way:
+            # the picture is drawn at its own size.
+            self._rows.min_filter = self._rows.mag_filter = "nearest"
         self._fbo = Fbo(size=(width, height))
         self._fbo.shader.fs = YUV_SHADER
         if not self._fbo.shader.success:
@@ -14488,6 +16345,90 @@ class YuvPicture:
         self._rows.blit_buffer(rows, colorfmt="luminance", bufferfmt="ubyte")
         self._fbo.ask_update()
         self._fbo.draw()
+
+
+#: 22.0: graphics chips drawn in software, by the name each gives itself
+#: (GL_RENDERER, in lower case): Mesa's llvmpipe, softpipe and lavapipe
+#: (under zink), Google's SwiftShader, Windows' Basic Render Driver (WARP,
+#: under ANGLE or D3D12) and GDI Generic, Apple's Software Renderer. In a
+#: virtual machine, a remote desktop session or without a graphics driver
+#: the chip's work is the processor's: there a picture drawn from its rows
+#: cost 2.2 to 2.7 times one drawn as RGB, from its coming to its drawing
+#: (desktop/bench_picture.py). Such a computer draws RGB, as before.
+CHIPS_IN_SOFTWARE = ("llvmpipe", "softpipe", "lavapipe", "swiftshader",
+                     "basic render", "warp", "gdi generic", "software")
+#: ...and any other must draw a known picture from its rows as FFmpeg makes
+#: RGB of them, within ROWS_PROOF_MOST of 255 in each block (3 apart at
+#: most in bench_picture.py): a chip that took YUV_SHADER and coloured
+#: wrongly would show a session nothing readable, with nothing to fall
+#: back to. The picture: ROWS_PROOF_COLOURS (black, white, grey, colours)
+#: in blocks ROWS_PROOF_BLOCK pixels square (even: each block's U and V
+#: its own), four to a row, each read inside ROWS_PROOF_EDGE of its edge.
+ROWS_PROOF_COLOURS = ((0, 0, 0), (255, 255, 255), (128, 128, 128),
+                      (200, 40, 40), (40, 180, 60), (40, 60, 200),
+                      (230, 210, 40), (180, 50, 190))
+ROWS_PROOF_BLOCK, ROWS_PROOF_EDGE, ROWS_PROOF_MOST = 16, 2, 8
+
+
+def rows_refused(chip: str) -> str:
+    """22.0: why a computer's graphics chip, named `chip` (GL_RENDERER),
+    may not draw pictures from their rows, or '' where it may: drawn in
+    software (CHIPS_IN_SOFTWARE); or the proof picture's rows drawn through
+    YuvPicture as a tile's are, read back, not as FFmpeg colours them
+    (proof_apart); or anything raising. On the UI thread, where the chip
+    is."""
+    named = next((word for word in CHIPS_IN_SOFTWARE
+                  if word in chip.lower()), "")
+    if named:
+        return f"drawn in software ({named})"
+    try:
+        rows, rgb, width, height = proof_picture()
+        picture = YuvPicture(width, height)
+        picture.draw(rows)
+        return proof_apart(picture.texture.pixels, rgb, width, height)
+    except Exception as exc:
+        return f"not drawn from rows ({exc})"
+
+
+def proof_apart(drawn: bytes, rgb: bytes, width: int, height: int) -> str:
+    """'' where the proof picture as the chip drew it (RGBA read back, its
+    lowest row first) is, in every block away from its edges, within
+    ROWS_PROOF_MOST of FFmpeg's RGB of it (its top row first); else what
+    is not."""
+    if len(drawn) != width * height * 4:
+        return f"{len(drawn)} bytes read back, not {width * height * 4}"
+    side, edge = ROWS_PROOF_BLOCK, ROWS_PROOF_EDGE
+    for n in range(len(ROWS_PROOF_COLOURS)):
+        left, top = n % 4 * side, n // 4 * side
+        for y in range(top + edge, top + side - edge):
+            for x in range(left + edge, left + side - edge):
+                want = tuple(rgb[(y * width + x) * 3:(y * width + x) * 3 + 3])
+                at = ((height - 1 - y) * width + x) * 4
+                got = tuple(drawn[at:at + 3])
+                if any(abs(a - b) > ROWS_PROOF_MOST
+                       for a, b in zip(want, got)):
+                    return f"coloured wrongly ({got} drawn for {want})"
+    return ""
+
+
+def proof_picture() -> tuple:
+    """(rows, rgb, width, height): rows_refused's picture, made I420 by
+    FFmpeg (BT.601's studio range, as a shared screen is coded), and the
+    RGB FFmpeg makes of those rows, as a tile is handed it."""
+    av, side = _pyav(), ROWS_PROOF_BLOCK
+    width = 4 * side
+    height = (len(ROWS_PROOF_COLOURS) + 3) // 4 * side
+    rgb = bytearray(width * height * 3)
+    for n, colour in enumerate(ROWS_PROOF_COLOURS):
+        left, top = n % 4 * side, n // 4 * side
+        for y in range(top, top + side):
+            at = (y * width + left) * 3
+            rgb[at:at + side * 3] = bytes(colour) * side
+    frame = av.VideoFrame(width, height, "rgb24")
+    frame.planes[0].update(_rows_padded(
+        bytes(rgb), width * 3, frame.planes[0].line_size, height))
+    rows = frame.reformat(format="yuv420p")
+    return i420_rows(rows), frame_rgb(rows, width, height)[0], width, height
 
 
 def unpack_planes(rows: bytes) -> Optional[tuple]:
@@ -14517,14 +16458,20 @@ class AndroidVideoCoder:
     up they are sent is Java's (18.1, VideoCall's own note): upright
     however the phone is held, the front camera's unmirrored."""
 
-    def __init__(self, want: Optional["VideoRung"] = None) -> None:
+    def __init__(self, want: Optional["VideoRung"] = None,
+                 back: bool = False) -> None:
         from jnius import autoclass                     # type: ignore
         activity = autoclass("org.kivy.android.PythonActivity").mActivity
         # 19.0 (VIDEO26, V1): a call's camera opens at Settings' video
         # quality (1080p60: 1920 x 1080 at 60 where the camera gives it);
-        # a video message's as before, near 1280 x 720 at 30.
-        self._java = _video_call_java()(activity) if want is None else \
-            _video_call_java()(activity, want.short, want.fps)
+        # a video message's as before, near 1280 x 720 at 30. 22.0
+        # (SCAN31): a code's scanner's, the back camera (`back`).
+        if back:
+            self._java = _video_call_java()(activity, *SCAN_CAMERA, True)
+        elif want is None:
+            self._java = _video_call_java()(activity)
+        else:
+            self._java = _video_call_java()(activity, want.short, want.fps)
         self.plan: list = []
         self.codec = "h264"
         self._serial = 0
@@ -14577,6 +16524,13 @@ class AndroidVideoCoder:
 
     def close(self) -> None:
         self._java.close()
+
+
+def android_scan_camera() -> AndroidVideoCoder:
+    """22.0 (SCAN31): the camera a code's scanner shows and reads
+    (CodeScanSheet): the back one, opened as a call opens its own; nothing
+    coded. On the UI thread, where Android finds the app's classes."""
+    return AndroidVideoCoder(back=True)
 
 
 # ---- 18.0 (PHONESHARE): a phone's screen in a call ----------------------------
@@ -15112,6 +17066,16 @@ class AndroidVideoDecoder:
     #: Its picture comes out a moment after it is handed in: asked for
     #: again with nothing in hand (VideoReceiver._decode).
     hands_out_late = True
+    #: 22.0: a picture the decoder has no room for (its input full: it is
+    #: still busy with the pictures before) is handed in again, ROOM_WAIT
+    #: apart, up to ROOM_TRIES times: about a picture's time at 24 a
+    #: second, all told. Before, it was given up at once, and every
+    #: picture after it waited for a key frame (a slow phone; Android 16's
+    #: emulator, Devices run 68: 7 of 26 decoded). What the decoder made
+    #: meanwhile is taken between tries, so one waiting for its output to
+    #: be taken goes on. Python waits, not Java: pyjnius may hold
+    #: Python's lock while Java runs, and the call's sound with it.
+    ROOM_TRIES, ROOM_WAIT = 8, 0.005
 
     def __init__(self, codec: str, rows: bool = False) -> None:
         from jnius import autoclass                     # type: ignore
@@ -15120,11 +17084,30 @@ class AndroidVideoDecoder:
 
     def decode(self, data: bytes, box: Optional[tuple],
                fill: bool) -> Optional[tuple]:
-        """The newest picture `data` brought out, for a w × h box. A
-        call's decoder (`rows`, 18.2) gives its own rows (I420, which
-        YuvPicture draws), as bytes; any other, or a device whose chip
-        cannot draw those (YuvPicture.usable), RGBA made in Java and
-        carried as text, as before."""
+        """The newest picture `data` brought out, for a w × h box
+        (_hand_in); one refused for want of room handed in again
+        (ROOM_TRIES). Raises ValueError, saying why, for one refused."""
+        tries, ready = 0, None
+        while True:
+            try:
+                got = self._hand_in(data, box, fill)
+            except ValueError:
+                if tries == self.ROOM_TRIES or not self._java.full():
+                    raise
+                tries += 1
+                time.sleep(self.ROOM_WAIT)
+                ready = self._hand_in(b"", box, fill) or ready
+                continue
+            return got if got is not None else ready
+
+    def _hand_in(self, data: bytes, box: Optional[tuple],
+                 fill: bool) -> Optional[tuple]:
+        """`data` handed to the decoder (b"": none, only what came out
+        taken), and the newest picture out. A call's decoder (`rows`,
+        18.2) gives its own rows (I420, which YuvPicture draws), as
+        bytes; any other, or a device whose chip cannot draw those
+        (YuvPicture.usable), RGBA made in Java and carried as text, as
+        before."""
         if self.rows and YuvPicture.usable:
             got = self._java.planes(bytes(data), bool(box),
                                     int(min(box)) if box else 0)
@@ -15180,7 +17163,7 @@ def android_selftest_wanted() -> bool:
 #: The self-test's checks, in the order it makes them.
 SELFTEST_CHECKS = ("call-classes", "call-audio", "codecs-encoders",
                    "codecs-decoders", "camera", "screen", "video-message",
-                   "video-draw", "camera-service")
+                   "video-draw", "scan", "camera-service")
 #: Notification.VISIBILITY_SECRET and FLAG_FOREGROUND_SERVICE (Android).
 NOTICE_SECRET, NOTICE_OF_SERVICE = -1, 0x40
 #: NotificationManager.IMPORTANCE_MIN and IMPORTANCE_LOW.
@@ -15225,6 +17208,7 @@ def android_selftest() -> None:
             verdicts.append(_selftest_screen(say))
             verdicts.append(_selftest_video_message(say))
             verdicts.append(_selftest_draw(say))
+            verdicts.append(_selftest_scan(say))                 # 22.0
             verdicts.append(_selftest_camera_service(say))
         verdicts.append(_selftest_service_notice(say))
         verdicts.append(_selftest_call_notice(say))
@@ -15716,6 +17700,67 @@ def _selftest_draw(say: Callable[..., str], wait: float = 10.0) -> str:
         "FAIL", f"the UI thread drew nothing in {wait:g} s")))
 
 
+#: 22.0 (SCAN31): the code the self-test reads (_selftest_scan): a
+#: profile's, as long as a real one (version 9).
+SELFTEST_CODE = json.dumps({
+    "v": 2, "app": WIRE_APP_TAG, "username": "selftest",
+    "address": "FecSe1fTestXq7KpRw2ZbN4mVd8HjLc6Ty",
+    "public_key": "02" + "5e1f7e57" * 8}, separators=(",", ":"))
+
+
+def _selftest_scan(say: Callable[..., str], read: Callable = None,
+                   wait: float = 10.0) -> str:
+    """22.0 (SCAN31): ZXing reads a code from the luminance the scanner
+    hands it (QrReader.readLuminance), on the UI thread, where the scanner
+    reads: a profile's code drawn into a picture the size VideoCall.preview
+    gives the scanner (480 x 852), its square taken as the scanner takes
+    it; the same picture light on dark; and one with no code, which reads
+    as none. The camera itself is the camera check's. `read` stands in for
+    Java in the desktop tests."""
+    from PIL import Image, ImageOps
+    read = read or read_qr_luminance
+    text = SELFTEST_CODE
+    code = qrcode.QRCode(box_size=5, border=2)        # a module, 5 pixels
+    code.add_data(text)
+    code.make(fit=True)
+    drawn = code.make_image(fill_color="#1B1915",
+                            back_color="#FFFFF8").convert("RGB")
+    # A 16:9 camera's picture upright, as makePreview sizes it (even rows).
+    width, height = SCAN_SIDE, (SCAN_SIDE * 16 // 9) & ~1
+    plain = Image.new("RGB", (width, height), (196, 190, 180))   # a desk
+    shown = plain.copy()
+    shown.paste(drawn, ((width - drawn.width) // 2,
+                        (height - drawn.height) // 2))
+    pictures = [picture.convert("RGBA").tobytes()
+                for picture in (shown, ImageOps.invert(shown), plain)]
+    result: list = []
+    done = threading.Event()
+
+    def look() -> None:
+        try:
+            got, most = [], 0.0
+            for rows in pictures:
+                began = time.perf_counter()
+                aim, side = middle_square(rows, width, height, SCAN_AIM)
+                got.append(read(rgba_luminance(aim, side, side), side, side))
+                most = max(most, time.perf_counter() - began)
+            said = ["read" if found == text else repr(found)
+                    for found in got[:2]]
+            result.append((
+                "PASS" if got == [text, text, None] else "FAIL",
+                f"a code of version {code.version} in a {side}x{side} "
+                f"square: {said[0]}; light on dark: {said[1]}; no code: "
+                f"{got[2]!r}; {most * 1000:.0f} ms a picture at most"))
+        except Exception as exc:
+            result.append(("FAIL", repr(exc)))
+        done.set()
+
+    run_on_ui(look)
+    done.wait(wait)
+    return say("scan", *(result[0] if result else (
+        "FAIL", f"the UI thread read nothing in {wait:g} s")))
+
+
 def _selftest_coded(say: Callable[..., str], check: str, coder, decoder,
                     pace: float, lacks: str = "FAIL",
                     late: float = 3.0,
@@ -15884,6 +17929,7 @@ class CallVideo:
     def __init__(self, me: str, textures: dict, on_key: Callable,
                  on_failed: Callable, who_of: Callable = lambda u: u,
                  on_strain: Optional[Callable] = None) -> None:
+        YuvPicture.prove()          # 22.0: a computer's chip, once a run
         self.me, self.textures = me, textures
         self.on_failed, self.who_of = on_failed, who_of
         self.coders: dict = {}                 # track -> coder
@@ -15896,6 +17942,7 @@ class CallVideo:
         self._drawn: dict = {}                 # (user, track) -> serial
         self._yuv: dict = {}        # (user, track) -> YuvPicture (18.2)
         self._emit: Optional[Callable] = None
+        self._parity: Optional[Callable] = None     # 22.0 (F): 1-to-1's
         self._clock = Clock.schedule_interval(self.tick, 1 / self.FPS)
 
     def start(self, track: str, helper: bool = False) -> str:
@@ -15924,16 +17971,20 @@ class CallVideo:
         self.textures.pop((self.me, track), None)
         self._drawn.pop((self.me, track), None)
 
-    def attach(self, emit_for: Callable) -> None:
+    def attach(self, emit_for: Callable,
+               parity_for: Optional[Callable] = None) -> None:
         """The call's engine is up: what is on is sent through it;
-        `emit_for(track)` is the engine's emit for that track."""
-        self._emit = emit_for
+        `emit_for(track)` is the engine's emit for that track. 22.0 (F):
+        `parity_for(track)`, a 1-to-1 call's: its parity's group size for
+        each picture (VideoSender's `parity`)."""
+        self._emit, self._parity = emit_for, parity_for
         for track in list(self.coders):
             if track not in self.senders:
                 self._send(track)
 
     def _send(self, track: str) -> None:
-        sender = VideoSender(track, self.coders[track], self._emit(track))
+        sender = VideoSender(track, self.coders[track], self._emit(track),
+                             self._parity(track) if self._parity else None)
         self.senders[track] = sender
         sender.start()
 
@@ -16010,6 +18061,9 @@ class CallVideo:
             if fmt == "i420":             # 18.2: a phone's decoder's rows
                 self._draw_rows((user, track), tile, data, w, h)
                 continue
+            # 22.0: a computer's tile made smaller is handed RGB again
+            # after rows: their picture let go, made again if rows return
+            self._yuv.pop((user, track), None)
             tex = self.textures.get((user, track))
             fresh = tex is None or tuple(tex.size) != (w, h) or \
                 tex.colorfmt != fmt
@@ -16027,9 +18081,10 @@ class CallVideo:
 
     def _draw_rows(self, key: tuple, tile, rows: bytes, w: int,
                    h: int) -> None:
-        """A picture that came as I420 rows, into its tile's texture
+        """A picture that came as I420 rows (a phone's decoder's; 22.0, a
+        computer's near its own size), into its tile's texture
         (YuvPicture). Where the chip refuses, said once in the log, and
-        the decoders asked for RGBA from then on."""
+        the decoders asked for RGBA (RGB) from then on."""
         yuv = self._yuv.get(key)
         fresh = yuv is None or yuv.size != (w, h)
         try:
@@ -16964,6 +19019,12 @@ class Call:
         self.rc_pointer_odd = 0
         self.rc_pointer: Optional[tuple] = None
         self.rc_began = 0.0            # 21.1: this side began to control
+        # 22.0 (CURTAIN31): the computer: what its curtain is, as last told
+        # (RemoteCurtain.said: "up", "no", "off"; None: none, or rising).
+        self.rc_curtain: Optional[str] = None
+        # 22.0 (O): the account of each session on now: "here" (this
+        # computer is controlled), "there" (this side controls theirs).
+        self.rc_accounts: dict = {}
 
     @property
     def tag_bytes(self) -> bytes:
@@ -17949,9 +20010,11 @@ class DeskCapture(threading.Thread):
         self.error = ""
         self.gave: Optional[tuple] = None
         self.shown = DESK_PERSON
+        self.still = False       # 22.0 (E): SCREEN_STILL_RATE a second
         self._cond = threading.Condition()
         self._frame, self._serial = None, 0
         self._halt = threading.Event()
+        self._sooner = threading.Event()        # 22.0 (E): set_still
 
     def run(self) -> None:
         av = _pyav()
@@ -17995,9 +20058,20 @@ class DeskCapture(threading.Thread):
                 self.shown = shown
                 self._frame, self._serial = frame, self._serial + 1
                 self._cond.notify_all()
-            period = 1.0 / self.fps            # 21.2: as asked now
+            # 21.2: as asked now; 22.0 (E): slower while long still
+            period = 1.0 / (SCREEN_STILL_RATE if self.still else self.fps)
             due = max(due + period, now - period)
-            self._halt.wait(max(0.0, due - time.monotonic()))
+            if self._sooner.wait(max(0.0, due - time.monotonic())):
+                self._sooner.clear()
+                due = time.monotonic()      # no longer still: read now
+
+    def set_still(self, still: bool) -> None:
+        """22.0 (E): read SCREEN_STILL_RATE times a second while `still`
+        (FfmpegVideoCoder._look_now), and at `fps` again at once when not."""
+        if still != self.still:
+            self.still = still
+            if not still:
+                self._sooner.set()
 
     def next_frame(self, after: int, timeout: float) -> Optional[tuple]:
         """(serial, frame) newer than `after`, or None in `timeout`."""
@@ -18010,6 +20084,7 @@ class DeskCapture(threading.Thread):
 
     def stop(self) -> None:
         self._halt.set()
+        self._sooner.set()
 
 
 def capture_for(source: VideoSource):
@@ -18124,6 +20199,644 @@ def remote_control_why_not() -> str:
         "(Wayland, or a Mac for now)")
 
 
+# ---- 22.0 (CURTAIN31): a curtain over this computer while used from afar ---
+# The owner (UNLOCK30's note: the overseas PC locked while it is used, and
+# working). Settings › Remote access › Curtain while used from afar
+# (Windows; off unless turned on): while someone controls this computer, a
+# window of a thread of its own covers every screen and says who, and since
+# when. Windows keeps it out of every copy of the screen
+# (WDA_EXCLUDEFROMCAPTURE), so gdigrab and the service's helper read the
+# desktop beneath it, and it lets every click through to the windows
+# beneath (the session's own clicks). The computer's own keyboard and mouse
+# are held: a low-level hook drops each event that no program put in (the
+# session's come through SendInput, which Windows flags as put in).
+# Whoever is at the computer always gets it back: Ctrl+Alt+Del cannot be
+# held, and Windows' own screen in front (that one, the lock screen, a
+# permission prompt) takes the curtain down at once, until control begins
+# again; it also goes with control, with the call, when the session stops
+# saying that control goes on, and with the process. A session that begins
+# on the lock screen (Lock when the session ends) gets its curtain once it
+# has unlocked the computer. .private/PLANS.md, section 5;
+# .private/PLAN_V22.md, 3.4.
+
+#: The first Windows that keeps a window out of copies of the screen:
+#: Windows 10 version 2004 (build 19041). An older one takes the same call
+#: and blacks the window out of copies instead (as WDA_MONITOR), which
+#: would blank the session's own picture: no curtain there.
+CURTAIN_BUILD = 19041
+WDA_EXCLUDEFROMCAPTURE = 0x11
+#: How often its thread looks (twice a second): Windows' own screen in
+#: front; the session still saying that control goes on; the curtain above
+#: every other window, over every screen.
+CURTAIN_CHECK = 0.5
+#: The session says so each second while this computer is controlled
+#: (_remote_tick); not said for this long (Ferritext hung, or control ended
+#: some way not foreseen), the curtain goes.
+CURTAIN_RENEW = 5.0
+#: Windows takes a low-level hook off without a word once it has been slow
+#: to answer (LowLevelHooksTimeout, up to a second; this process's other
+#: threads can hold Python's lock that long while busy): the hooks are put
+#: on again this often, the new ones before the old are taken off.
+CURTAIN_REHOOK = 5.0
+#: The flag Windows sets on a low-level hook's event that a program put in
+#: (SendInput), not the computer's own keyboard (LLKHF_INJECTED) or mouse
+#: (LLMHF_INJECTED).
+CURTAIN_KEY_INJECTED, CURTAIN_MOUSE_INJECTED = 0x10, 0x01
+#: Its window: above all others (WS_EX_TOPMOST), in no list of windows
+#: (TOOLWINDOW), never taking the keyboard (NOACTIVATE), and letting every
+#: click through (LAYERED with TRANSPARENT, as the helper's bar: the
+#: session's clicks land on the windows beneath); a popup, shown only once
+#: Windows keeps it out of copies.
+CURTAIN_EX_STYLE = 0x00000008 | 0x00000080 | 0x08000000 | 0x00080000 | \
+    0x00000020
+CURTAIN_STYLE = 0x80000000                                     # WS_POPUP
+#: What someone at the computer may be holding as the curtain rises, let go
+#: of then (RemoteCurtain._let_go): its hooks drop their own letting go, and
+#: Windows would keep it held for the session (its typing shifted, its clicks
+#: Ctrl-clicks, its pointer's moves drags). The left and right Shift, Ctrl,
+#: Alt and Windows keys, as (virtual key, scan code, flags of its key-up:
+#: KEYUP, and EXTENDEDKEY for a key that is one); the three buttons, as
+#: (virtual key, the mouse's flag for letting it go).
+CURTAIN_HELD_KEYS = ((0xA0, 0x2A, 0x2), (0xA1, 0x36, 0x2),         # Shift
+                     (0xA2, 0x1D, 0x2), (0xA3, 0x1D, 0x3),         # Ctrl
+                     (0xA4, 0x38, 0x2), (0xA5, 0x38, 0x3),         # Alt
+                     (0x5B, 0x5B, 0x3), (0x5C, 0x5C, 0x3))         # Windows
+CURTAIN_HELD_BUTTONS = ((0x01, 0x0004), (0x02, 0x0010),   # left, right,
+                        (0x04, 0x0040))                   # middle
+#: A key no keyboard has (vkE8), pressed and let go before an Alt or a
+#: Windows key is let go: let go alone, Windows takes that key for a tap and
+#: opens the Start menu, or the window's menu bar, which would then take the
+#: session's keys.
+CURTAIN_MASK_KEY = 0xE8
+#: Why a curtain did not go up, or went down (RemoteCurtain.why), as this
+#: computer's log of its sessions says it.
+CURTAIN_WHY = {
+    "old": N_("Windows 10 version 2004 or later is needed to keep it out "
+              "of the session's picture"),
+    "refused": N_("Windows did not keep it out of the session's picture"),
+    "hooks": N_("Windows did not let it hold the keyboard and mouse"),
+    "desktop": N_("Windows' own screen came in front (Ctrl+Alt+Del, the "
+                  "lock screen, a permission prompt)"),
+    "renew": N_("Ferritext stopped saying that the session goes on"),
+    "closed": N_("its window was closed"),
+    "error": N_("it could not be made")}
+
+
+def remote_curtain_on() -> bool:
+    """22.0 (CURTAIN31): Settings › Remote access › Curtain while used from
+    afar (Windows; off unless turned on)."""
+    return IS_WINDOWS and load_prefs().get("remote_curtain") is True
+
+
+def windows_build() -> int:
+    """The build of the Windows this runs on, as Windows itself says (not
+    the one an older program is told it runs on); 0 elsewhere."""
+    try:
+        return int(sys.getwindowsversion().platform_version[2])
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return 0
+
+
+def curtain_drops(code: int, flags: int, injected: int) -> bool:
+    """22.0 (CURTAIN31): whether the curtain's hook keeps an event from the
+    computer: one of its own keyboard or mouse, which no program put in (no
+    `injected` flag). A code other than HC_ACTION (0) is passed on."""
+    return code == 0 and not flags & injected
+
+
+def curtain_desktop_ours(user32, kernel32) -> bool:
+    """22.0 (CURTAIN31): whether Windows still shows the desktop this
+    thread is on: not one of its own (Ctrl+Alt+Del's screen, the lock and
+    sign-in screens, a permission prompt), which a person's program cannot
+    open, nor the screen saver's."""
+    import ctypes
+    from ctypes import wintypes
+
+    def name(desk) -> Optional[str]:
+        found, need = ctypes.create_unicode_buffer(64), wintypes.DWORD()
+        if not desk or not user32.GetUserObjectInformationW(
+                desk, 2, found, ctypes.sizeof(found),
+                ctypes.byref(need)):                           # UOI_NAME
+            return None
+        return found.value
+    shown = user32.OpenInputDesktop(0, False, 0x0001)   # DESKTOP_READOBJECTS
+    if not shown:
+        return False
+    try:
+        here = name(user32.GetThreadDesktop(kernel32.GetCurrentThreadId()))
+        return here is not None and name(shown) == here
+    finally:
+        user32.CloseDesktop(shown)
+
+
+_CURTAIN_DLLS = None
+_CURTAIN_TYPES = None
+
+
+def _curtain_dlls():
+    """(user32, kernel32, gdi32) as the curtain uses them, every call's
+    argument and return types declared: handles as pointers, so none is cut
+    to 32 bits."""
+    global _CURTAIN_DLLS
+    if _CURTAIN_DLLS is not None:
+        return _CURTAIN_DLLS
+    import ctypes
+    from ctypes import wintypes as w
+    H, D, B, I, U = ctypes.c_void_p, w.DWORD, w.BOOL, ctypes.c_int, \
+        ctypes.c_uint
+    WP, LP = ctypes.c_size_t, ctypes.c_ssize_t   # WPARAM; LPARAM, LRESULT
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    g = ctypes.WinDLL("gdi32", use_last_error=True)
+    for dll, name, res, args in (
+            (k, "GetCurrentThreadId", D, ()),
+            (k, "GetModuleHandleW", H, (w.LPCWSTR,)),
+            (u, "RegisterClassExW", w.ATOM, (H,)),
+            (u, "UnregisterClassW", B, (w.LPCWSTR, H)),
+            (u, "CreateWindowExW", H, (D, w.LPCWSTR, w.LPCWSTR, D, I, I, I,
+                                       I, H, H, H, H)),
+            (u, "DestroyWindow", B, (H,)),
+            (u, "IsWindow", B, (H,)),
+            (u, "SetWindowPos", B, (H, H, I, I, I, I, U)),
+            (u, "SetLayeredWindowAttributes", B, (H, D, ctypes.c_ubyte, D)),
+            (u, "SetWindowDisplayAffinity", B, (H, D)),
+            (u, "GetWindowDisplayAffinity", B, (H, ctypes.POINTER(D))),
+            (u, "SetWindowsHookExW", H, (I, H, H, D)),
+            (u, "UnhookWindowsHookEx", B, (H,)),
+            (u, "CallNextHookEx", LP, (H, I, WP, LP)),
+            (u, "GetMessageW", B, (H, H, U, U)),
+            (u, "PeekMessageW", B, (H, H, U, U, U)),
+            (u, "DispatchMessageW", LP, (H,)),
+            (u, "PostThreadMessageW", B, (D, U, WP, LP)),
+            (u, "SetTimer", ctypes.c_size_t, (H, ctypes.c_size_t, U, H)),
+            (u, "KillTimer", B, (H, ctypes.c_size_t)),
+            (u, "DefWindowProcW", LP, (H, U, WP, LP)),
+            (u, "BeginPaint", H, (H, H)),
+            (u, "EndPaint", B, (H, H)),
+            (u, "GetClientRect", B, (H, H)),
+            (u, "FillRect", I, (H, H, H)),
+            (u, "DrawTextW", I, (H, w.LPCWSTR, I, H, U)),
+            (u, "EnumDisplayMonitors", B, (H, H, H, LP)),
+            (u, "GetSystemMetrics", I, (I,)),
+            (u, "GetAsyncKeyState", ctypes.c_short, (I,)),
+            (u, "SendInput", U, (U, H, I)),
+            (u, "OpenInputDesktop", H, (D, B, D)),
+            (u, "GetThreadDesktop", H, (D,)),
+            (u, "CloseDesktop", B, (H,)),
+            (u, "GetUserObjectInformationW", B, (H, I, H, D,
+                                                 ctypes.POINTER(D))),
+            (u, "SetThreadDpiAwarenessContext", H, (H,)),
+            (g, "GetStockObject", H, (I,)),
+            (g, "CreateFontW", H, (I, I, I, I, I, D, D, D, D, D, D, D, D,
+                                   w.LPCWSTR)),
+            (g, "SelectObject", H, (H, H)),
+            (g, "DeleteObject", B, (H,)),
+            (g, "SetBkMode", I, (H, I)),
+            (g, "SetTextColor", D, (H, D))):
+        try:
+            function = getattr(dll, name)
+        except AttributeError:          # an older Windows lacks it
+            continue
+        function.restype, function.argtypes = res, list(args)
+    _CURTAIN_DLLS = (u, k, g)
+    return _CURTAIN_DLLS
+
+
+def _curtain_types():
+    """The structures and procedure types the curtain hands Windows."""
+    global _CURTAIN_TYPES
+    if _CURTAIN_TYPES is not None:
+        return _CURTAIN_TYPES
+    import ctypes
+    from ctypes import wintypes as w
+    from types import SimpleNamespace
+    # Windows calls these as stdcall, which 64-bit Windows makes the same
+    # as C's; C's elsewhere (the tests' stand-ins).
+    procedure = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+    LP = ctypes.c_ssize_t
+    WNDPROC = procedure(LP, ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t,
+                        LP)
+
+    class WNDCLASSEXW(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_uint), ("style", ctypes.c_uint),
+                    ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int),
+                    ("hInstance", ctypes.c_void_p),
+                    ("hIcon", ctypes.c_void_p), ("hCursor", ctypes.c_void_p),
+                    ("hbrBackground", ctypes.c_void_p),
+                    ("lpszMenuName", w.LPCWSTR),
+                    ("lpszClassName", w.LPCWSTR),
+                    ("hIconSm", ctypes.c_void_p)]
+
+    class PAINTSTRUCT(ctypes.Structure):
+        _fields_ = [("hdc", ctypes.c_void_p), ("fErase", w.BOOL),
+                    ("rcPaint", w.RECT), ("fRestore", w.BOOL),
+                    ("fIncUpdate", w.BOOL),
+                    ("rgbReserved", ctypes.c_byte * 32)]
+
+    class KBDLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [("vkCode", w.DWORD), ("scanCode", w.DWORD),
+                    ("flags", w.DWORD), ("time", w.DWORD),
+                    ("dwExtraInfo", ctypes.c_size_t)]
+
+    class MSLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [("pt", w.POINT), ("mouseData", w.DWORD),
+                    ("flags", w.DWORD), ("time", w.DWORD),
+                    ("dwExtraInfo", ctypes.c_size_t)]
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [("dx", w.LONG), ("dy", w.LONG), ("mouseData", w.DWORD),
+                    ("dwFlags", w.DWORD), ("time", w.DWORD),
+                    ("dwExtraInfo", ctypes.c_size_t)]
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", w.WORD), ("wScan", w.WORD), ("dwFlags", w.DWORD),
+                    ("time", w.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+    class INPUT_UNION(ctypes.Union):         # MOUSEINPUT is the largest
+        _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", w.DWORD), ("u", INPUT_UNION)]
+    _CURTAIN_TYPES = SimpleNamespace(
+        WNDPROC=WNDPROC, WNDCLASSEXW=WNDCLASSEXW, PAINTSTRUCT=PAINTSTRUCT,
+        KBDLLHOOKSTRUCT=KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT=MSLLHOOKSTRUCT,
+        MOUSEINPUT=MOUSEINPUT, KEYBDINPUT=KEYBDINPUT, INPUT_UNION=INPUT_UNION,
+        INPUT=INPUT,
+        HOOKPROC=procedure(LP, ctypes.c_int, ctypes.c_size_t, LP),
+        MONITORENUMPROC=procedure(w.BOOL, ctypes.c_void_p, ctypes.c_void_p,
+                                  ctypes.POINTER(w.RECT), LP))
+    return _CURTAIN_TYPES
+
+
+class RemoteCurtain:
+    """22.0 (CURTAIN31): the curtain over this computer while someone uses
+    it from afar (see above): a window over every screen saying `words`,
+    kept out of copies of the screen and letting clicks through, and hooks
+    that hold the computer's own keyboard and mouse, all of a thread of its
+    own. `up()` puts it up, once Windows shows the person's desktop (a
+    session that begins on the lock screen unlocks it first), letting go
+    of any modifier key or button held there as it does; the session
+    `renew()`s it each second; `down()` takes it down at once, from any
+    thread. Once up, it goes by itself as well (`why`), for good: Windows'
+    own screen in front ("desktop": whoever is at the computer pressed
+    Ctrl+Alt+Del, or it locked), not renewed for CURTAIN_RENEW ("renew"),
+    its window closed ("closed"); and it does not go up where Windows
+    cannot keep it out of copies ("old", "refused") or let it hold the
+    keyboard and mouse ("hooks"). `shown`: None until it is up or cannot
+    be, then whether it is up. `dlls` (user32, kernel32, gdi32) and
+    `build` stand in for Windows' in the tests."""
+
+    def __init__(self, words: str, dlls=None,
+                 build: Optional[int] = None) -> None:
+        self.words = words
+        self.dlls = dlls or _curtain_dlls()
+        self.build = windows_build() if build is None else build
+        self.shown: Optional[bool] = None
+        self.was_up = False
+        self.why = ""
+        self.hwnd = None                    # its window, kept once it goes
+        self._lock = threading.Lock()
+        self._wanted = True
+        self._renewed = time.monotonic()
+        self._thread_id = 0
+        self._class = f"FerritextCurtain{id(self):x}"
+        # The procedures Windows calls (the window's, the two hooks'): kept
+        # while it may, as Windows holds only their address.
+        self._window_proc = self._hook_procs = None
+        self._hooks: tuple = ()
+        self._hooked_at = 0.0
+        self._box: Optional[tuple] = None
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="fext-curtain")
+
+    def up(self) -> None:
+        self._thread.start()
+
+    def renew(self) -> None:
+        """The session says that control goes on (each second)."""
+        self._renewed = time.monotonic()
+
+    def down(self) -> None:
+        """Down at once (any thread): its thread is woken, and takes its
+        window and hooks with it; one that has not begun does not."""
+        with self._lock:
+            self._wanted = False
+            thread = self._thread_id
+        if thread:
+            self.dlls[0].PostThreadMessageW(thread, 0x0012, 0, 0)  # WM_QUIT
+
+    def said(self) -> Optional[str]:
+        """What the side controlling is told (its state word's "cu"): "up";
+        "no", it could not go up; "off", it went down here while control
+        goes on; None while it waits to go up."""
+        with self._lock:
+            if self.shown is None:
+                return None
+            return "up" if self.shown else "off" if self.was_up else "no"
+
+    def join(self, timeout: float) -> None:
+        if self._thread.is_alive():
+            self._thread.join(timeout)
+
+    # -- its thread -----------------------------------------------------------
+    def _run(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+        u, k, _g = self.dlls
+        message = wintypes.MSG()
+        # This thread's message queue made, for down() to post to.
+        u.PeekMessageW(ctypes.byref(message), None, 0, 0, 0)  # PM_NOREMOVE
+        with self._lock:
+            self._thread_id = k.GetCurrentThreadId()
+            wanted = self._wanted
+        why = "control"
+        try:
+            if not wanted:
+                why = "control"
+            elif self.build < CURTAIN_BUILD:
+                why = "old"
+            else:
+                why = self._wait(message, self._awaited)
+            if why == "shown":
+                why = self._rise()
+            if not why:
+                with self._lock:
+                    self.shown = self.was_up = True
+                why = self._wait(message, self._check)
+        except Exception:
+            log.exception("remote: the curtain")
+            why = "error"
+        finally:
+            self._fall()
+            with self._lock:
+                self.shown, self.why = False, why
+            if why != "control":
+                log.warning("remote: the curtain %s (%s)", "went down"
+                            if self.was_up else "did not go up", why)
+
+    def _rise(self) -> str:
+        """Its window and hooks, up: '' once they are, else why not."""
+        import ctypes
+        from ctypes import wintypes
+        u, k, _g = self.dlls
+        types_ = _curtain_types()
+        try:            # every screen in its own pixels, whatever the process
+            u.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))  # PER_MONITOR
+        except AttributeError:                           # _AWARE_V2; Windows
+            pass                                         # 10 1607 and later
+        module = k.GetModuleHandleW(None)
+        self._window_proc = types_.WNDPROC(self._paint)
+        kind = types_.WNDCLASSEXW(cbSize=ctypes.sizeof(types_.WNDCLASSEXW),
+                                  lpfnWndProc=self._window_proc,
+                                  hInstance=module,
+                                  lpszClassName=self._class)
+        if not u.RegisterClassExW(ctypes.byref(kind)):
+            self._window_proc = None
+            return "error"
+        x, y, width, height = self._screen()
+        self.hwnd = u.CreateWindowExW(CURTAIN_EX_STYLE, self._class,
+                                      "Ferritext", CURTAIN_STYLE, x, y,
+                                      width, height, None, None, module, None)
+        if not self.hwnd:
+            return "error"
+        u.SetLayeredWindowAttributes(self.hwnd, 0, 255, 0x2)  # LWA_ALPHA
+        kept = wintypes.DWORD()
+        if not u.SetWindowDisplayAffinity(self.hwnd,
+                                          WDA_EXCLUDEFROMCAPTURE) or \
+                not u.GetWindowDisplayAffinity(self.hwnd,
+                                               ctypes.byref(kept)) or \
+                kept.value != WDA_EXCLUDEFROMCAPTURE:
+            return "refused"
+        if not self._hook():
+            return "hooks"
+        try:
+            self._let_go()
+        except Exception:                 # what is held stays; it goes up
+            log.exception("remote: the curtain could not let go of what "
+                          "was held there")
+        with self._lock:
+            if not self._wanted:
+                return "control"
+        self._place(show=True)
+        return ""
+
+    def _let_go(self) -> None:
+        """What someone at the computer holds as it rises, let go of
+        (CURTAIN_HELD_KEYS, CURTAIN_HELD_BUTTONS), once its hooks are on:
+        put in as the session's input is, which they pass. Said in the log
+        if Windows refuses; the curtain goes up all the same."""
+        import ctypes
+        u = self.dlls[0]
+        types_ = _curtain_types()
+
+        def key(vk: int, scan: int, flags: int):
+            return types_.INPUT(type=1, u=types_.INPUT_UNION(
+                ki=types_.KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags)))
+        keys = [held for held in CURTAIN_HELD_KEYS
+                if u.GetAsyncKeyState(held[0]) & 0x8000]
+        buttons = [types_.INPUT(type=0, u=types_.INPUT_UNION(
+            mi=types_.MOUSEINPUT(dwFlags=flag)))
+            for vk, flag in CURTAIN_HELD_BUTTONS
+            if u.GetAsyncKeyState(vk) & 0x8000]
+        events = [key(*held) for held in keys] + buttons
+        if any(held[0] in (0xA4, 0xA5, 0x5B, 0x5C) for held in keys):
+            # An Alt or a Windows key among them: CURTAIN_MASK_KEY first.
+            events[:0] = [key(CURTAIN_MASK_KEY, 0, 0),
+                          key(CURTAIN_MASK_KEY, 0, 0x2)]
+        if not events:
+            return
+        took = u.SendInput(len(events), (types_.INPUT * len(events))(*events),
+                           ctypes.sizeof(types_.INPUT))
+        if took != len(events):
+            log.warning("remote: the curtain could not let go of what was "
+                        "held there (Windows took %s of %s)", took,
+                        len(events))
+
+    def _wait(self, message, check) -> str:
+        """`check()` now and each CURTAIN_CHECK, its thread's messages in
+        between (the hooks are called within them): the first answer it
+        gives that is not ''."""
+        import ctypes
+        u = self.dlls[0]
+        said = check()
+        if said:
+            return said
+        timer = u.SetTimer(None, 0, int(CURTAIN_CHECK * 1000), None)
+        try:
+            while True:
+                got = u.GetMessageW(ctypes.byref(message), None, 0, 0)
+                if got == 0:                               # WM_QUIT: down()
+                    return "control"
+                if got < 0:
+                    return "error"
+                if message.message == 0x0113 and not message.hWnd:
+                    said = check()                # WM_TIMER, its thread's
+                    if said:
+                        return said
+                    continue
+                u.DispatchMessageW(ctypes.byref(message))
+        finally:
+            u.KillTimer(None, timer)
+
+    def _awaited(self) -> str:
+        """Before it goes up: "shown" once Windows shows this thread's
+        desktop. Control can begin on the lock screen (a computer locked as
+        the last session ended), which the session then unlocks: the
+        curtain goes up then, not before. Why not, if it must not; ''
+        meanwhile."""
+        u, k, _g = self.dlls
+        with self._lock:
+            if not self._wanted:
+                return "control"
+        if time.monotonic() - self._renewed > CURTAIN_RENEW:
+            return "renew"
+        return "shown" if curtain_desktop_ours(u, k) else ""
+
+    def _check(self) -> str:
+        """Twice a second while it is up: why it must go now, or ''."""
+        u, k, _g = self.dlls
+        with self._lock:
+            if not self._wanted:
+                return "control"
+        if time.monotonic() - self._renewed > CURTAIN_RENEW:
+            return "renew"
+        if not u.IsWindow(self.hwnd):
+            return "closed"
+        if not curtain_desktop_ours(u, k):
+            return "desktop"
+        if time.monotonic() - self._hooked_at >= CURTAIN_REHOOK and \
+                not self._hook():
+            return "hooks"
+        self._place()
+        return ""
+
+    def _fall(self) -> None:
+        """Its hooks and window gone, the last its thread does."""
+        u, k, _g = self.dlls
+        for hook in self._hooks:
+            u.UnhookWindowsHookEx(hook)
+        self._hooks = ()
+        if self.hwnd:
+            u.DestroyWindow(self.hwnd)
+        if self._window_proc is not None:
+            u.UnregisterClassW(self._class, k.GetModuleHandleW(None))
+
+    def _screen(self) -> tuple:
+        """Every screen: Windows' virtual screen, (x, y, width, height)."""
+        u = self.dlls[0]
+        return tuple(u.GetSystemMetrics(n) for n in (76, 77, 78, 79))
+
+    def _place(self, show: bool = False) -> None:
+        """Over every screen (they may change), above every other window:
+        one that came above it since (the taskbar, clicked) goes back
+        under."""
+        import ctypes
+        box = self._screen()
+        flags = 0x0010 | (0x0040 if show else 0)  # NOACTIVATE, SHOWWINDOW
+        if box == self._box:
+            flags |= 0x0001 | 0x0002                       # NOSIZE, NOMOVE
+        self._box = box
+        self.dlls[0].SetWindowPos(self.hwnd, ctypes.c_void_p(-1), *box,
+                                  flags)                   # HWND_TOPMOST
+
+    def _hook(self) -> bool:
+        """Its low-level hooks on (or on again), the new ones before the
+        old are taken off; False where Windows refuses them."""
+        u, k, _g = self.dlls
+        if self._hook_procs is None:
+            types_ = _curtain_types()
+            self._hook_procs = (types_.HOOKPROC(self._key),
+                                types_.HOOKPROC(self._mouse))
+        module = k.GetModuleHandleW(None)
+        keys = u.SetWindowsHookExW(13, self._hook_procs[0], module, 0)
+        mouse = u.SetWindowsHookExW(14, self._hook_procs[1], module, 0)
+        if not (keys and mouse):              # WH_KEYBOARD_LL, WH_MOUSE_LL
+            for hook in (keys, mouse):
+                if hook:
+                    u.UnhookWindowsHookEx(hook)
+            return False
+        for hook in self._hooks:
+            u.UnhookWindowsHookEx(hook)
+        self._hooks, self._hooked_at = (keys, mouse), time.monotonic()
+        return True
+
+    def _key(self, code: int, wparam: int, lparam: int) -> int:
+        """WH_KEYBOARD_LL: the computer's own keys dropped (1); the rest,
+        and the session's, passed on."""
+        flags = _curtain_types().KBDLLHOOKSTRUCT.from_address(
+            lparam).flags if code == 0 else 0
+        if curtain_drops(code, flags, CURTAIN_KEY_INJECTED):
+            return 1
+        return self.dlls[0].CallNextHookEx(None, code, wparam, lparam)
+
+    def _mouse(self, code: int, wparam: int, lparam: int) -> int:
+        """WH_MOUSE_LL: as _key, for the mouse."""
+        flags = _curtain_types().MSLLHOOKSTRUCT.from_address(
+            lparam).flags if code == 0 else 0
+        if curtain_drops(code, flags, CURTAIN_MOUSE_INJECTED):
+            return 1
+        return self.dlls[0].CallNextHookEx(None, code, wparam, lparam)
+
+    def _paint(self, hwnd, message: int, wparam: int, lparam: int) -> int:
+        """Its window's procedure: black, its words amid each screen."""
+        import ctypes
+        from ctypes import wintypes
+        u, _k, g = self.dlls
+        if message == 0x0014:                              # WM_ERASEBKGND
+            return 1                         # all of it is painted below
+        if message != 0x000F:                                    # WM_PAINT
+            return u.DefWindowProcW(hwnd, message, wparam, lparam)
+        types_ = _curtain_types()
+        paint = types_.PAINTSTRUCT()
+        dc = u.BeginPaint(hwnd, ctypes.byref(paint))
+        try:
+            whole = wintypes.RECT()
+            u.GetClientRect(hwnd, ctypes.byref(whole))
+            u.FillRect(dc, ctypes.byref(whole), g.GetStockObject(4))  # BLACK
+            font = g.CreateFontW(-max(16, u.GetSystemMetrics(1) // 32), 0, 0,
+                                 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
+            old = g.SelectObject(dc, font)   # 1: DEFAULT_CHARSET; 5: CLEARTYPE
+            g.SetBkMode(dc, 1)                                # TRANSPARENT
+            g.SetTextColor(dc, 0x00B4B4B4)                    # a light grey
+
+            def one(_monitor, _dc, box, _data) -> bool:
+                u.DrawTextW(dc, self.words, -1, box, 0x25)  # CENTER, VCENTER
+                return True                                  # SINGLELINE
+            u.EnumDisplayMonitors(dc, None, types_.MONITORENUMPROC(one), 0)
+            g.SelectObject(dc, old)
+            g.DeleteObject(font)
+        finally:
+            u.EndPaint(hwnd, ctypes.byref(paint))
+        return 0
+
+
+def curtain_log_words(said: str, why: str) -> str:
+    """22.0 (CURTAIN31): what this computer's log of its sessions says of
+    its curtain (RemoteCurtain.said and why)."""
+    if said == "up":
+        return tr("the curtain is up: whoever is at this computer sees who "
+                  "uses it from afar, not what they do")
+    reason = tr(CURTAIN_WHY.get(why, CURTAIN_WHY["error"]))
+    return tr("the curtain could not be put up: {why}", why=reason) \
+        if said == "no" else tr("the curtain went down: {why}", why=reason)
+
+
+def curtain_words(said: str, name: str) -> str:
+    """22.0 (CURTAIN31): what the side controlling is told as their
+    computer's curtain goes up, cannot, or goes down."""
+    if said == "up":
+        return tr("A curtain hides {name}'s screen from whoever is there, "
+                  "and holds its keyboard and mouse", name=name)
+    if said == "no":
+        return tr("{name}'s computer could not put up its curtain: whoever "
+                  "is there sees its screen. Keys › What went wrong there "
+                  "says why.", name=name)
+    return tr("{name}'s computer took its curtain down (Ctrl+Alt+Del there, "
+              "or it locked): whoever is there sees its screen until you "
+              "take control again.", name=name)
+
+
 #: Remote access (unattended): how long a grant lasts, the choices offered
 #: (days; 0 until removed).
 REMOTE_GRANTS = ((1, N_("For a day")), (7, N_("For a week")),
@@ -18208,17 +20921,18 @@ def remote_access_summary(me: str) -> str:
 def remote_sessions() -> list:
     """The last REMOTE_SESSIONS_KEPT times someone controlled this
     computer, newest first: {"who", "start", "end", "kind"} ("asked":
-    allowed here; "away": by its access list)."""
+    allowed here; "away": by its access list), and (22.0, O) "summary":
+    the session's last line in the log, how it went."""
     raw = load_prefs().get("remote_sessions")
     return [s for s in raw if isinstance(s, dict)] if isinstance(raw, list) \
         else []
 
 
-def remote_session_kept(who: str, kind: str, start: float,
-                        end: float) -> None:
+def remote_session_kept(who: str, kind: str, start: float, end: float,
+                        summary: str = "") -> None:
     save_pref("remote_sessions", ([{"who": who, "kind": kind, "start": start,
-                                    "end": end}] + remote_sessions())
-              [:REMOTE_SESSIONS_KEPT])
+                                    "end": end, "summary": summary}] +
+                                  remote_sessions())[:REMOTE_SESSIONS_KEPT])
 
 
 def keep_awake(on: bool, display: bool = False) -> bool:
@@ -18351,8 +21065,13 @@ def sanitize_remote_state(word: dict) -> dict:
             "sv": word.get("sv") is True,
             # 21.1 (CURSOR30): its picture without the pointer.
             "pt": word.get("pt") is True,
+            # 22.0 (CURTAIN31): its curtain: up, could not go up, went down.
+            "cu": word.get("cu") if word.get("cu") in ("up", "no", "off")
+            else None,
             "hp": (sanitize_programs([word["hp"]]) or [None])[0]
-            if isinstance(word.get("hp"), dict) else None}
+            if isinstance(word.get("hp"), dict) else None,
+            # 22.0 (O): its screen as it is sent (Keys › Connection)
+            "pic": sanitize_picture_word(word.get("pic"))}
 
 
 # ---- 21.0 (NEXT29): what a controlled computer keeps of its sessions ------
@@ -18410,6 +21129,310 @@ def remote_screen_said(word: str, hung: Optional[dict] = None) -> str:
             "prompt-view": tr("the screen: a permission prompt, which a "
                               "session may not answer here"),
             "ok": tr("the screen: usable again")}.get(word, word)
+
+
+# ---- 22.0 (O): a session says what happened to it --------------------------
+# The owner reported "no picture" from a session far away more than once,
+# with nothing to go on. From 22.0 each side of a session keeps an account
+# of it (SessionAccount): lines in its log (the first picture, the way
+# changing, the screen's ceiling moving, no picture yet, and at its end how
+# it went, which the computer also keeps in its list of sessions); while
+# controlling, Keys › Connection and Copy details. The account reads plain
+# numbers once a second (_remote_tick, CallEngine.account): nothing is
+# worked out on the call's thread, and nothing is done each frame.
+
+#: A line of the way, and one of the screen's ceiling, this often at the
+#: most: a way that comes and goes, or a ceiling that steps every two
+#: seconds, would push the session's other lines out of the log
+#: (REMOTE_LOG_LINES). How long nothing was heard is in the session's last.
+REMOTE_ACCOUNT_EVERY = 10.0
+#: The side controlling says once, in its log (as its call screen says),
+#: that no picture has come this long into a session: twice the slowest
+#: first picture 22.0 is held to (6 s, over an upload of 1 Mbit/s), and
+#: the longest a VideoReceiver waits between asking for one (NOTHING_MOST).
+REMOTE_NO_PICTURE = 12.0
+#: The first picture's line waits for what their computer says it sends
+#: ("pic", in its state word) this long at the most: that word comes at
+#: least every five seconds (_remote_tick); one before 22.0 never sends it.
+REMOTE_PICTURE_TOLD = 5.0
+#: The codecs, by the names people know them by.
+VIDEO_CODEC_NAMES = {"h264": "H.264", "hevc": "HEVC", "av1": "AV1"}
+
+
+def sanitize_picture_word(raw) -> Optional[dict]:
+    """A computer's "pic" (its shared screen as it is sent now: size, rate,
+    codec, ceiling and kbit/s sent at its last check), each field checked;
+    None for anything else, or from a Ferritext before 22.0."""
+    if not isinstance(raw, dict) or raw.get("c") not in VIDEO_CODECS:
+        return None
+    got = {"w": _int(raw.get("w"), 1, 16384),
+           "h": _int(raw.get("h"), 1, 16384), "f": _int(raw.get("f"), 1, 240),
+           "c": raw["c"], "top": _int(raw.get("top"), 0, 100000),
+           "kbps": _int(raw.get("kbps"), 0, 100000)}
+    return None if None in got.values() else got
+
+
+def picture_words(picture: Optional[dict]) -> str:
+    """A screen's picture as it is sent ("pic"), in words; '' unknown."""
+    if not picture:
+        return ""
+    return tr("{width}x{height}, {fps} a second, {codec}, up to {kbps} "
+              "kbit/s", width=picture["w"], height=picture["h"],
+              fps=picture["f"], kbps=picture["top"],
+              codec=VIDEO_CODEC_NAMES.get(picture["c"], picture["c"]))
+
+
+def way_words(path: Optional[str], rtt) -> str:
+    """The way and its round trip, as the call's meter says them; that
+    nothing was heard lately, when there is no way."""
+    return call_path_label(path, rtt) or tr(
+        "nothing heard from the other side lately")
+
+
+def screen_words(screen: Optional[str]) -> str:
+    """Their computer's screen as its last state word said it (None: it
+    has said none)."""
+    if screen is None:
+        return tr("no word from their computer yet")
+    return tr("the screen: usable") if screen == "ok" else \
+        remote_screen_said(screen)
+
+
+def share_words(part: int, whole: int) -> str:
+    """`part` of `whole` as a percentage, to a tenth."""
+    return f"{100 * part / whole:.1f}" if whole > 0 else "0.0"
+
+
+def remote_connection_words(facts: dict, base: Optional[dict] = None) -> str:
+    """Keys › Connection, while this side controls a computer: the way and
+    its round trip; their screen as it is sent (its size and rate, kbit/s
+    at its last check); of its pieces known of since the session began
+    (`base`: the numbers then), the share asked for again."""
+    parts = [way_words(facts["path"], facts["rtt"])]
+    picture = facts["picture"]
+    if picture:
+        parts += [tr("{width}x{height}, {fps} a second", width=picture["w"],
+                     height=picture["h"], fps=picture["f"]),
+                  tr("{kbps} kbit/s", kbps=picture["kbps"])]
+    base = base or {}
+    pieces = facts["pieces"] - base.get("pieces", 0)
+    if pieces > 0:
+        parts.append(tr("{share}% of pieces asked again", share=share_words(
+            facts["again"] - base.get("again", 0), pieces)))
+    return " · ".join(parts)
+
+
+class SessionAccount:
+    """22.0 (O): one remote session's account on one side, from control's
+    beginning to its end (the UI thread's alone): the computer controlled
+    ("here": its screen goes out) or the side controlling it ("there": the
+    screen comes). Each second `tick` is given the numbers read then
+    (RemoteControlMixin._account_facts) and gives the lines due, each said
+    once, or REMOTE_ACCOUNT_EVERY apart; `end` gives the last. Counts are
+    read as they stand since the call began: the session's are what grew
+    since it began (`base`). It keeps its lines, for Copy details."""
+
+    def __init__(self, side: str, now: float, facts: dict) -> None:
+        self.side, self.began, self.began_at = side, now, time.time()
+        self.base, self.last = dict(facts), dict(facts)
+        self.lines: list = []                 # (time.time(), line)
+        # When the first picture was seen, and whether its line was said;
+        # whether "no picture" was.
+        self.first: Optional[float] = None
+        self.first_said = self.waited = False
+        # The way and the screen's ceiling as last said, and when.
+        self.way, self.ceiling = facts["path"], self._ceiling(facts)
+        self.way_at = self.ceiling_at = now - REMOTE_ACCOUNT_EVERY
+        # For the last line: seconds by way (None: nothing heard), the
+        # round trip's samples, and (the side controlling) the kbit/s their
+        # computer said it sent, over the seconds it said it.
+        self.ticked, self.ways = now, {}
+        self.rtt_sum, self.rtt_count = 0.0, 0
+        self.kbps_sum = self.kbps_time = 0.0
+
+    @staticmethod
+    def _ceiling(facts: dict) -> Optional[int]:
+        return (facts["picture"] or {}).get("top")
+
+    def grew(self, facts: dict, key: str) -> int:
+        """How much a count grew in this session."""
+        return max(0, (facts[key] or 0) - (self.base[key] or 0))
+
+    def tick(self, now: float, facts: dict) -> list:
+        """The lines due now (the caller logs them)."""
+        lines = []
+        if self.first is None and facts["pictured"]:
+            self.first = now
+        if self.first is not None and not self.first_said and (
+                facts["picture"] or now - self.first >= REMOTE_PICTURE_TOLD):
+            lines.append(self._first_line(now, facts))
+        elif self.first is None and self.side == "there" and \
+                not self.waited and now - self.began >= REMOTE_NO_PICTURE:
+            lines.append(self._nothing_line(now, facts))
+        if facts["path"] != self.way and \
+                now - self.way_at >= REMOTE_ACCOUNT_EVERY:
+            self.way, self.way_at = facts["path"], now
+            lines.append(tr("The way changed: {way}", way=way_words(
+                facts["path"], facts["rtt"])))
+        ceiling = self._ceiling(facts)
+        if self.ceiling is None:
+            self.ceiling = ceiling             # first told: not a move
+        elif ceiling is not None and ceiling != self.ceiling and \
+                now - self.ceiling_at >= REMOTE_ACCOUNT_EVERY:
+            line = tr("The screen's ceiling moved from {was} to {kbps} "
+                      "kbit/s", was=self.ceiling, kbps=ceiling)
+            if self.side == "here":            # why: what they lost
+                line += " · " + tr("{share}% lost at the last check",
+                                   share=f"{facts['loss'] * 100:.1f}")
+            self.ceiling, self.ceiling_at = ceiling, now
+            lines.append(line)
+        self._tally(now, facts)
+        self.lines += [(time.time(), line) for line in lines]
+        return lines
+
+    def _first_line(self, now: float, facts: dict) -> str:
+        """The first picture: how long after control began it went out
+        (here) or came (there), what it is, the way. It says the way and
+        the ceiling: lines of either come REMOTE_ACCOUNT_EVERY after."""
+        self.first_said = True
+        waited = self.first - self.began
+        when = tr("at once") if waited < 0.5 else tr(
+            "within {seconds} s", seconds=max(1, round(waited)))
+        self.way, self.way_at = facts["path"], now
+        if self._ceiling(facts) is not None:
+            self.ceiling, self.ceiling_at = self._ceiling(facts), now
+        head = tr("The first picture went out {when}" if self.side == "here"
+                  else "The first picture came {when}", when=when)
+        return " · ".join(part for part in (
+            head, picture_words(facts["picture"]),
+            way_words(facts["path"], facts["rtt"])) if part)
+
+    def _nothing_line(self, now: float, facts: dict) -> str:
+        """No picture yet (the side controlling; the case the owner met):
+        what came of their pictures, the key frames asked for, what their
+        computer last said of its screen, the way."""
+        self.waited = True
+        self.way, self.way_at = facts["path"], now
+        heard = self.grew(facts, "heard")
+        whole, lost = self.grew(facts, "whole"), self.grew(facts, "lost")
+        if not (heard or whole or lost):
+            came = tr("nothing of it heard")
+        elif facts["repairs"]:
+            came = tr("{heard} pieces heard, {asked} asked again",
+                      heard=heard, asked=self.grew(facts, "again"))
+        else:                       # no piece is counted: its pictures are
+            came = tr("{whole} pictures whole, {lost} lost", whole=whole,
+                      lost=lost)
+        return " · ".join((
+            tr("No picture after {seconds} s",
+               seconds=round(now - self.began)), came,
+            trn("{n} key frame asked for", "{n} key frames asked for",
+                self.grew(facts, "keys")),
+            screen_words(facts["screen"]),
+            way_words(facts["path"], facts["rtt"])))
+
+    def _tally(self, now: float, facts: dict) -> None:
+        """The seconds since the last tick, by way; the round trip; their
+        kbit/s (there). The screen's own picture and sender go before the
+        session's end is read (here): they are kept as last read."""
+        took, self.ticked = max(0.0, now - self.ticked), now
+        self.ways[facts["path"]] = self.ways.get(facts["path"], 0.0) + took
+        if facts["rtt"] is not None:
+            self.rtt_sum += facts["rtt"]
+            self.rtt_count += 1
+        if self.side == "there" and facts["picture"]:
+            self.kbps_sum += facts["picture"]["kbps"] * took
+            self.kbps_time += took
+        kept = dict(facts)
+        for key in ("picture", "pictures"):
+            if kept[key] is None:
+                kept[key] = self.last[key]
+        self.last = kept
+
+    def end(self, now: float, facts: dict) -> list:
+        """The session's last lines: its first picture's, if still owed;
+        then how it went: how long; its pictures; of their pieces, the
+        share sent again (asked again, there) and as parity (rebuilt,
+        there); key frames asked for; kbit/s on average; the way most of it
+        went, and how long nothing was heard."""
+        self._tally(now, facts)
+        facts = self.last
+        lines = [self._first_line(now, facts)] \
+            if self.first is not None and not self.first_said else []
+        seconds = now - self.began
+        pieces, extra = self.grew(facts, "pieces"), self.grew(facts, "extra")
+        again = share_words(self.grew(facts, "again"), pieces)
+        parts = [tr("The session lasted {time}",
+                    time=call_clock(int(seconds)))]
+        # Shares of the pieces counted (none are, there, from a computer
+        # before 22.0: its pictures are in Copy details).
+        if self.side == "here":
+            parts.append(tr("{pictures} pictures sent",
+                            pictures=self.grew(facts, "pictures")))
+            if pieces:
+                parts.append(tr("{share}% of pieces sent again", share=again))
+            if extra:
+                parts.append(tr("{share}% sent as parity",
+                                share=share_words(extra, pieces)))
+            kbps = self.grew(facts, "bytes") * 8 / 1000 / max(1.0, seconds)
+        else:
+            parts.append(tr("{pictures} pictures came",
+                            pictures=self.grew(facts, "pictures")))
+            if pieces:
+                parts.append(tr("{share}% of pieces asked again",
+                                share=again))
+            if extra:
+                parts.append(tr("{share}% rebuilt",
+                                share=share_words(extra, pieces)))
+            kbps = self.kbps_sum / self.kbps_time if self.kbps_time else None
+        parts.append(trn("{n} key frame asked for", "{n} key frames asked for",
+                         self.grew(facts, "keys")))
+        if kbps is not None:
+            parts.append(tr("{kbps} kbit/s on average", kbps=round(kbps)))
+        heard = {way: s for way, s in self.ways.items() if way is not None}
+        if heard:
+            parts.append(call_path_label(
+                max(heard, key=heard.get),
+                self.rtt_sum / self.rtt_count if self.rtt_count else None))
+        if self.ways.get(None, 0.0) >= 1.0:
+            parts.append(tr("nothing heard for {seconds} s",
+                            seconds=round(self.ways[None])))
+        lines.append(" · ".join(parts))
+        self.lines += [(time.time(), line) for line in lines]
+        return lines
+
+    def details(self, now: float, facts: dict) -> str:
+        """Copy details (the side controlling): when this session began,
+        its lines so far, the connection now, their screen as last said,
+        and its counts. Not one holds a name, an address, a key or a
+        network address."""
+        out = [tr("Ferritext {version}: a session controlling a computer "
+                  "from afar", version=APP_VERSION),
+               tr("It began {time}, {seconds} s ago", time=time.strftime(
+                   "%Y-%m-%d %H:%M:%S", time.localtime(self.began_at)),
+                  seconds=round(now - self.began))]
+        out += [time.strftime("%H:%M:%S ", time.localtime(at)) + line
+                for at, line in self.lines]
+        out += [tr("Now: {connection}", connection=remote_connection_words(
+                    facts, self.base)),
+                screen_words(facts["screen"]),
+                tr("Since it began: {pictures} pictures came; {heard} pieces "
+                   "heard, {asked} asked again, {back} came back, {rebuilt} "
+                   "rebuilt; {keys} key frames asked for; {whole} pictures "
+                   "whole, {lost} lost",
+                   pictures=self.grew(facts, "pictures"),
+                   heard=self.grew(facts, "heard"),
+                   asked=self.grew(facts, "again"),
+                   back=self.grew(facts, "back"),
+                   rebuilt=self.grew(facts, "extra"),
+                   keys=self.grew(facts, "keys"),
+                   whole=self.grew(facts, "whole"),
+                   lost=self.grew(facts, "lost"))]
+        if not facts["repairs"]:
+            out.append(tr("Pieces lost are not asked for again in this "
+                          "call: their Ferritext is older, or its asks went "
+                          "unanswered"))
+        return "\n".join(out)
 
 
 def rcmd_text_parts(text: str, room: int = RCMD_BYTES - 160) -> list:
@@ -18620,11 +21643,20 @@ def remote_saver() -> bool:
     return IS_MOBILE if chosen is None else chosen is True
 
 
+def remote_line_choices() -> tuple:
+    """22.0 (NATIVE32): the sizes Picture size offers here: REMOTE_LINES,
+    but for REMOTE_NATIVE on a phone, which draws a computer's screen
+    smaller (video_box) and whose decoder may take no 4K."""
+    return tuple(n for n in REMOTE_LINES
+                 if n != REMOTE_NATIVE or not IS_MOBILE)
+
+
 def remote_lines() -> int:
     """21.2: the size this side asks a computer it controls to send its
-    screen at (Settings › Remote access, Keys): REMOTE_LINES' or 0, Auto."""
+    screen at (Settings › Remote access, Keys): one remote_line_choices
+    offers, or 0, Auto."""
     chosen = load_prefs().get("remote_lines")
-    return chosen if chosen in REMOTE_LINES else 0
+    return chosen if chosen in remote_line_choices() else 0
 
 
 def remote_lines_auto() -> int:
@@ -18645,12 +21677,16 @@ def remote_view_rows(app: "FextApp", then: Callable[[], None],
     once one is chosen; `opened(menu)` opens a row's menu (Keys: closed
     first, as its other rows)."""
     lines, rate = remote_lines(), remote_rate()
-    return [ListRow("screen", tr("Picture size"), tr(
-        "Auto: up to {lines}p, never more than their screen",
-        lines=remote_lines_auto()) if not lines else tr(
-        "{lines}p, never more than their screen", lines=lines),
-        chevron=True, on_tap=lambda: opened(
-            lambda: choose_remote_lines(app, then))),
+    if not lines:
+        size = tr("Auto: up to {lines}p, never more than their screen",
+                  lines=remote_lines_auto())
+    elif lines == REMOTE_NATIVE:                       # 22.0 (NATIVE32)
+        size = tr("Their screen's own size, up to {lines}p", lines=lines)
+    else:
+        size = tr("{lines}p, never more than their screen", lines=lines)
+    return [ListRow(
+        "screen", tr("Picture size"), size, chevron=True,
+        on_tap=lambda: opened(lambda: choose_remote_lines(app, then))),
         ListRow("video", tr("Frame rate"), tr(
             "Auto: as their computer is set (30 a second, or 60 with its "
             "Smoother screen)") if not rate else tr(
@@ -18659,19 +21695,25 @@ def remote_view_rows(app: "FextApp", then: Callable[[], None],
 
 
 def choose_remote_lines(app: "FextApp", then: Callable[[], None]) -> None:
-    """...the size, each with the most it may take while things move."""
+    """...the size, each with the most it may take while things move (22.0:
+    screen_top, as the plan holds it)."""
     now, rate = remote_lines(), remote_rate() or VIDEO_SCREEN.fps
 
     def pick(lines: int) -> None:
         app.set_remote_view("remote_lines", lines)
         then()
+
+    def named(lines: int) -> str:
+        mbps = f"{screen_top(lines, rate) / 1000:g}"
+        if lines == REMOTE_NATIVE:                     # 22.0 (NATIVE32)
+            return tr("Their screen's own, up to {lines}p · up to {mbps} "
+                      "Mbit/s", lines=lines, mbps=mbps)
+        return tr("{lines}p · up to {mbps} Mbit/s", lines=lines, mbps=mbps)
     MenuSheet([("check" if not now else "screen", tr(
         "Auto · up to {lines}p", lines=remote_lines_auto()),
         lambda: pick(0))] + [
-        ("check" if n == now else "screen", tr(
-            "{lines}p · up to {mbps} Mbit/s", lines=n,
-            mbps=f"{screen_steps(n, rate)[0] / 1000:g}"),
-         lambda n=n: pick(n)) for n in REMOTE_LINES],
+        ("check" if n == now else "screen", named(n), lambda n=n: pick(n))
+        for n in remote_line_choices()],
         title=tr("Picture size")).open()
 
 
@@ -18700,9 +21742,16 @@ def remote_limit_word() -> dict:
     """What the side controlling a computer asks of its screen, every few
     seconds and when it changes: Data saver's ceiling (0: none), that it
     draws the pointer itself (21.1), and (21.2) the size and rate. A
-    Ferritext before 21.2 reads the first two only."""
-    return {"op": "limit", "kbps": REMOTE_SAVER_KBPS if remote_saver()
-            else 0, "pt": 1, "h": remote_lines_asked(), "f": remote_rate()}
+    Ferritext before 21.2 reads the first two only. 22.0 (NATIVE32): a
+    size above REMOTE_BEFORE goes in "hn", which one before 22.0 does not
+    read; its "h" says REMOTE_BEFORE."""
+    lines = remote_lines_asked()
+    word = {"op": "limit", "kbps": REMOTE_SAVER_KBPS if remote_saver()
+            else 0, "pt": 1, "h": min(lines, REMOTE_BEFORE),
+            "f": remote_rate()}
+    if lines > REMOTE_BEFORE:
+        word["hn"] = lines
+    return word
 
 
 # ---- what the controlled computer can tell and do (Windows) ----------------
@@ -24769,7 +27818,10 @@ class SyncWorker(threading.Thread):
             if self.stop_event.is_set() or self.wake_event.is_set():
                 return
             self._beat()
-            time.sleep(min(0.1, end - time.monotonic()))
+            # 22.0: never a negative wait (a slow _beat could pass
+            # `end`: time.sleep then raised, and the worker's thread
+            # ended until the app started it again).
+            time.sleep(max(0.0, min(0.1, end - time.monotonic())))
 
     # ---- outbound frames (called from UI thread too) -------------------------
     def send_ws(self, payload: dict) -> bool:
@@ -28687,23 +31739,24 @@ class VerifySheet(Sheet):
         self.dismiss()
 
     def _scan(self) -> None:
-        if IS_ANDROID:                  # 21.1: the steps first (ScanSteps)
-            ScanStepsSheet(tr("Ask them to show their code: on their phone, "
-                              "your chat's menu (its three dots), then "
-                              "Verify. Yours is on this screen, for them "
-                              "to scan."),
-                           self._camera).open()
+        if IS_ANDROID:     # 22.0: the scanner (21.1's steps on Android 5)
+            scan_code_on_phone(tr("Ask them to show their code: on their "
+                                  "phone, your chat's menu (its three "
+                                  "dots), then Verify. Yours is on this "
+                                  "screen, for them to scan."),
+                               self._found, self._camera, self._failed)
         else:
             open_desktop_camera(self._read, on_choose=self._pick)
 
+    def _failed(self, why: str) -> None:
+        self.set_status(self.status, why, COL_DANGER)
+
     def _camera(self) -> None:
-        def failed(why: str) -> None:
-            self.set_status(self.status, why, COL_DANGER)
         try:
-            android_take_photo(self._read, failed)
+            android_take_photo(self._read, self._failed)
         except Exception:
             log.exception("camera failed")
-            failed(tr("Couldn't open the camera"))
+            self._failed(tr("Couldn't open the camera"))
 
     def _pick(self) -> None:
         ImageChooserModal(self._read, title=tr("Their code")).open()
@@ -28715,6 +31768,10 @@ class VerifySheet(Sheet):
                                             "— try again, closer and "
                                             "steadier"), COL_DANGER)
             return
+        self._found(text)
+
+    def _found(self, text: str) -> None:
+        """A code read: from a picture, or (22.0) by the scanner."""
         found = address_in_qr(text)
         if found == self.peer:
             self.app.set_verified(self.peer, True)
@@ -28754,6 +31811,159 @@ class ScanStepsSheet(Sheet):
             self.add(InfoLabel(f"{n}.  {step}", font_size=fs(15)))
         self.add(Btn(tr("Open the camera"), on_release=lambda _w: (
             self.dismiss(), go())))
+
+
+def scan_code_on_phone(where: str, found: Callable[[str], None],
+                       photo: Callable[[], None],
+                       failed: Callable[[str], None]) -> None:
+    """22.0 (SCAN31): a code scanned with this phone, `where` saying where
+    it is shown. From Android 6, inside the app (CodeScanSheet), once the
+    camera's permission is given: asked for here, as a video call asks
+    for it. `found(text)` gets the first code read, as a photo's code
+    would be. On Android 5, whose calls and their camera are off, and
+    where the camera does not open: 21.1's steps, then the phone's own
+    camera app (ScanStepsSheet; `photo` opens it). `failed(why)`: the
+    permission refused."""
+    def steps() -> None:
+        ScanStepsSheet(where, photo).open()
+
+    def scan() -> None:
+        try:
+            camera = android_scan_camera()
+        except Exception:
+            log.exception("scanner: the camera would not open")
+            steps()
+            return
+        CodeScanSheet(camera, where, found, steps).open()
+
+    if android_calls_too_old():
+        steps()
+    elif android_has_permission("android.permission.CAMERA"):
+        scan()
+    else:
+        android_request_permissions(
+            ["android.permission.CAMERA"], lambda _p, grants: run_on_ui(
+                scan if grants and all(grants) else
+                (lambda: failed(tr("Scanning a code needs the camera "
+                                   "permission")))))
+
+
+class CodeScanSheet(Sheet):
+    """22.0 (SCAN31, the lasting answer to "scanning a code on a phone is
+    unclear"): a code scanned inside the app, Android 6 and later. What
+    the back camera sees, from the camera a call uses (`camera`:
+    android_scan_camera), its middle in a square window, and a square
+    inside it to aim at (SCAN_AIM); each third picture (SCAN_EVERY) that
+    square is read (read_qr_luminance). The first code read goes to
+    `found`, where a photo's code goes. The camera is let go on every way
+    out (let_go): a code read, the sheet closed (Cancel, Back, a tap
+    beside it), the app out of sight and a call beginning
+    (FextApp._stop_scanning), a fault. A camera that cannot open (its
+    error, or no picture in SCAN_NO_PICTURE) gives way to `instead`: the
+    steps, and the phone's own camera app."""
+
+    #: How often a new picture is looked for: twice as often as VideoCall
+    #: makes one (each 66 ms at most), so that none waits long.
+    LOOK_EVERY = 1 / 30
+
+    def __init__(self, camera, where: str, found: Callable[[str], None],
+                 instead: Callable[[], None]) -> None:
+        super().__init__(tr("Scan a code"))
+        self.camera, self.found, self.instead = camera, found, instead
+        self._texture, self._serial, self._pictures = None, None, 0
+        self._since = time.monotonic()
+        side = int(min(dp(300), Window.width - dp(44),
+                       Window.height * 0.46))
+        aim = side * SCAN_AIM
+        edge = (side - aim) / 2
+        holder = AnchorLayout(size_hint_y=None, height=side)
+        window = RelativeLayout(size_hint=(None, None), size=(side, side))
+        with window.canvas:
+            Color(0, 0, 0, 1)                   # dark until a picture comes
+            Rectangle(pos=(0, 0), size=(side, side))
+            self._shown = Color(1, 1, 1, 0)
+            self._picture = Rectangle(pos=(0, 0), size=(side, side))
+            Color(0, 0, 0, .4)                  # dimmed beyond the square
+            for x, y, w, h in ((0, 0, side, edge),
+                               (0, side - edge, side, edge),
+                               (0, edge, edge, aim),
+                               (side - edge, edge, edge, aim)):
+                Rectangle(pos=(x, y), size=(w, h))
+            Color(1, 1, 1, .9)
+            Line(rectangle=(edge, edge, aim, aim), width=dp(1.5))
+        holder.add_widget(window)
+        self.add(holder)
+        self.add(hint(where))
+        self.add(hint(tr("Hold the phone so that the code sits inside the "
+                         "square. It is read as soon as it is seen: there "
+                         "is nothing to press.")))
+        self.add(Btn(tr("Cancel"), kind="quiet",
+                     on_release=lambda _w: self.dismiss()))
+        self.bind(on_dismiss=lambda *_a: self.let_go())
+        self._tick = Clock.schedule_interval(self._look, self.LOOK_EVERY)
+
+    def _look(self, _dt: float) -> None:
+        """A Clock callback that raises ends the app (Kivy): a fault in
+        showing or reading a picture is the scanner's end, as the
+        camera's error is (unless it ended already)."""
+        try:
+            text = self._next()
+        except Exception as exc:
+            log.exception("scanner: a picture could not be read")
+            if self.camera is not None:
+                self._cannot(repr(exc))
+            return
+        if text:
+            self.let_go()
+            self.dismiss()
+            self.found(text)
+
+    def _next(self) -> Optional[str]:
+        """A new picture, if one came, into the window; each third one's
+        square read: the code's text, or None."""
+        camera = self.camera
+        if camera is None:
+            return None
+        if camera.error:
+            self._cannot(camera.error)
+            return None
+        got = camera.preview((SCAN_SIDE, SCAN_SIDE))
+        if got is None or got[0] == self._serial:
+            if not self._pictures and \
+                    time.monotonic() - self._since > SCAN_NO_PICTURE:
+                self._cannot(f"no picture in {SCAN_NO_PICTURE:g} s")
+            return None
+        self._serial, rows, width, height = got[:4]
+        self._pictures += 1
+        square, side = middle_square(rows, width, height)
+        self._texture = frame_texture(self._texture,
+                                      (square, side, side, "rgba"))
+        self._picture.texture = self._texture
+        self._shown.a = 1
+        if self._pictures % SCAN_EVERY:
+            return None
+        aim, across = middle_square(rows, width, height, SCAN_AIM)
+        return read_qr_luminance(rgba_luminance(aim, across, across),
+                                 across, across)
+
+    def _cannot(self, why: str) -> None:
+        """The camera cannot be used here: let go, and the steps and the
+        phone's own camera app instead (21.1)."""
+        log.warning("scanner: %s: the steps instead", why)
+        self.let_go()
+        self.dismiss()
+        self.instead()
+
+    def let_go(self) -> None:
+        """The camera let go at once (VideoCall closes it on its own
+        thread): every way out comes here. Asked again, nothing."""
+        self._tick.cancel()
+        camera, self.camera = self.camera, None
+        if camera is not None:
+            try:
+                camera.close()
+            except Exception:
+                log.exception("scanner: the camera would not close")
 
 
 class LinkSheet(Sheet):
@@ -29904,9 +33114,14 @@ class NewIdentityModal(Sheet):
     def _scan_key(self) -> None:
         """18.2: the key for another device, from its code on that
         device's screen (My profile, the private key revealed): the
-        camera, or on a computer a picture of it."""
+        camera, or on a computer a picture of it. 22.0: on a phone, the
+        scanner inside the app (21.1's steps on Android 5)."""
         def failed(why: str) -> None:
             self.set_status(self.status, why, T.alert)
+
+        def found(text: str) -> None:
+            self.key_entry.text = text
+            self._import_key()
 
         def read(path: str) -> None:
             text = read_qr_image(path)
@@ -29914,18 +33129,18 @@ class NewIdentityModal(Sheet):
                 failed(tr("No code found in that picture — try again, "
                           "closer and steadier"))
                 return
-            self.key_entry.text = text
-            self._import_key()
+            found(text)
+
         def camera() -> None:
             try:
                 android_take_photo(read, failed)
             except Exception:
                 log.exception("camera failed")
                 failed(tr("Couldn't open the camera"))
-        if IS_ANDROID:                  # 21.1: the steps first (ScanSteps)
-            ScanStepsSheet(tr("On the other device: My profile › Reveal "
-                              "the private key. Its code shows below the "
-                              "keys."), camera).open()
+        if IS_ANDROID:
+            scan_code_on_phone(tr("On the other device: My profile › "
+                                  "Reveal the private key. Its code shows "
+                                  "below the keys."), found, camera, failed)
         else:
             open_desktop_camera(read, on_choose=lambda: ImageChooserModal(
                 read, title=tr("A key's code")).open())
@@ -33407,7 +36622,8 @@ class RemoteKeysSheet(Sheet):
     """19.0.1 (REMOTE191): keys this side cannot press on their computer
     itself (its own system takes them, or a phone has none) and what their
     computer can do for it: Ctrl+Alt+Del's place, its programs, a restart,
-    and Data saver for their screen."""
+    and Data saver for their screen. 22.0 (O): how the session goes, with
+    Copy details."""
 
     KEYS = ((N_("Task Manager"), ("ctrl", "shift", "escape")),
             (N_("Start menu"), ("meta",)),
@@ -33417,6 +36633,10 @@ class RemoteKeysSheet(Sheet):
             (N_("Copy"), ("ctrl", "c")), (N_("Paste"), ("ctrl", "v")),
             (N_("Undo"), ("ctrl", "z")), (N_("Select all"), ("ctrl", "a")),
             (N_("Esc"), ("escape",)), (N_("Delete"), ("delete",)))
+
+    #: 22.0 (O): the one made last, its Connection said again each second
+    #: while it is open (RemoteControlMixin._account_tick).
+    shown: Optional["RemoteKeysSheet"] = None
 
     def __init__(self, app: "FextApp") -> None:
         call = app.call
@@ -33442,6 +36662,7 @@ class RemoteKeysSheet(Sheet):
                 self._then(app.remote_clip_get))]))
         self.add(SectionHead(tr("Their computer")))
         mbit = f"{REMOTE_SAVER_KBPS / 1000:g}"
+        self.connection = self._connection(app)                # 22.0 (O)
         way = [ListRow("pointer", tr("Trackpad"), tr(
             "A pointer your finger moves, as on a laptop's pad; off: tap "
             "where you click"), control=ToggleSwitch(
@@ -33462,8 +36683,25 @@ class RemoteKeysSheet(Sheet):
             ListRow("download", tr("Data saver"), tr(
                 "Their screen at {mbit} Mbit/s at most, for mobile data",
                 mbit=mbit), control=ToggleSwitch(
-                    remote_saver(), lambda on: app.set_remote_saver(on)))],
-            inset=0))
+                    remote_saver(), lambda on: app.set_remote_saver(on))),
+            self.connection], inset=0))
+        RemoteKeysSheet.shown = self
+
+    def _connection(self, app: "FextApp") -> ListRow:
+        """22.0 (O): how the session goes (remote_connection_words), and
+        Copy details: its lines and counts, for a report."""
+        copy = Btn(tr("Copy details"), kind="text", size_hint_x=None,
+                   pos_hint={"center_y": .5}, on_release=lambda _w:
+                   app.copy_text(app.remote_details()))
+        copy.width = copy.natural_width() + dp(8)
+        return ListRow("link", tr("Connection"), app.remote_connection(),
+                       control=copy)
+
+    def show_connection(self, words: str) -> None:
+        """Connection's words as they are now."""
+        hint = self.connection.hint
+        if hint is not None and hint.text != words:
+            hint.text = words
 
     def _then(self, then: Callable) -> None:
         self.dismiss()
@@ -33712,7 +36950,7 @@ class RemoteAccessSheet(Sheet):
                      on_release=lambda _w: self._rename())
         rename.width = rename.natural_width() + dp(8)
         self.add(SectionHead(tr("This computer")))
-        self.add(rows_card([ListRow("screen", device_name(), tr(
+        here = [ListRow("screen", device_name(), tr(
             "What the people listed see it as"), control=rename),
             ListRow("screen", tr("Smoother screen"), tr(
                 "Read 60 times a second, not 30, while it is controlled or "
@@ -33721,8 +36959,18 @@ class RemoteAccessSheet(Sheet):
                 "sooner; twice the work for this computer, and more data "
                 "while things move"), control=ToggleSwitch(
                     screen_fps() == 60,
-                    lambda on: save_pref("remote_smooth", bool(on))))],
-            inset=0))
+                    lambda on: save_pref("remote_smooth", bool(on))))]
+        if IS_WINDOWS:                              # 22.0 (CURTAIN31)
+            here.append(ListRow("screen", tr("Curtain while used from afar"),
+                                tr("While someone controls it from afar, its "
+                                   "screen says only who, and since when, "
+                                   "and its own keyboard and mouse do "
+                                   "nothing; Ctrl+Alt+Del there takes the "
+                                   "curtain down. Windows 10 version 2004 or "
+                                   "later"), control=ToggleSwitch(
+                                    remote_curtain_on(),
+                                    self.app.set_remote_curtain)))
+        self.add(rows_card(here, inset=0))
         # 21.2: how a computer this side controls sends its screen here.
         self.add(SectionHead(tr("Computers you control")))
         self.add(rows_card(remote_view_rows(self.app, self._fill) + [ListRow(
@@ -33767,14 +37015,23 @@ class RemoteAccessSheet(Sheet):
         if sessions:
             self.add(SectionHead(tr("Last sessions")))
             self.add(rows_card([ListRow(
-                "clock", self._name(str(s.get("who", ""))), tr(
-                    "{when} · {minutes} min · by the access list"
-                    if s.get("kind") == "away" else
-                    "{when} · {minutes} min · allowed here",
-                    when=when_text(s.get("start") or 0),
-                    minutes=max(1, round(((s.get("end") or 0) -
-                                          (s.get("start") or 0)) / 60))))
-                for s in sessions], inset=0))
+                "clock", self._name(str(s.get("who", ""))),
+                self._session_words(s)) for s in sessions], inset=0))
+
+    @staticmethod
+    def _session_words(session: dict) -> str:
+        """A kept session: when, how long, how it was let in; 22.0 (O): and
+        how it went, as its last line in the log said."""
+        words = tr("{when} · {minutes} min · by the access list"
+                   if session.get("kind") == "away" else
+                   "{when} · {minutes} min · allowed here",
+                   when=when_text(session.get("start") or 0),
+                   minutes=max(1, round(((session.get("end") or 0) -
+                                         (session.get("start") or 0)) / 60)))
+        summary = session.get("summary")
+        if isinstance(summary, str) and summary:
+            words += "\n" + summary
+        return words
 
     def _name(self, address: str) -> str:
         return person_name(self.app.store.get_contact(address) or {},
@@ -33925,6 +37182,14 @@ class DeskServiceSheet(Sheet):
                     "unlocked from afar."), control=ToggleSwitch(
                         bool(load_prefs().get("desk_lock_after_sign_in")),
                         lambda on: save_pref("desk_lock_after_sign_in",
+                                             bool(on)))),
+                ListRow("lock", tr("Lock when the session ends"), tr(
+                    "When a session from afar that used this computer ends, "
+                    "the screen is locked, so the computer is not left open "
+                    "on its desk; the next session unlocks it from afar."),
+                    control=ToggleSwitch(
+                        bool(load_prefs().get("desk_lock_after_session")),
+                        lambda on: save_pref("desk_lock_after_session",
                                              bool(on))))], inset=0))
             self.add(Btn(tr("Remove the service…"), kind="danger",
                          on_release=lambda _w: self._remove()))
@@ -34481,7 +37746,7 @@ class CallOverlay(ModalView):
             # 21.1: no picture yet (the owner's phone: none ever came).
             waited = time.monotonic() - (call.rc_began or time.monotonic())
             note = tr("Waiting for {name}'s screen…", name=name) \
-                if waited < 12 else tr(
+                if waited < REMOTE_NO_PICTURE else tr(              # 22.0
                     "{name}'s screen has not come through yet: it is asked "
                     "for again every few seconds. Keys › What went wrong "
                     "there may say why.", name=name)
@@ -39361,6 +42626,21 @@ class EmojiPanel(Concealable, BoxLayout):
         self.add_widget(self.grid_scroll)
         self._grids: dict = {}
         self._show(options[0][0])
+        # 22.0: closed, it is still drawn once, unseen, when its chat is
+        # first shown (as 21.2 drew it in every frame), and only then left
+        # out (_draw_parts): the first drawing of its keys costs several
+        # times a later one, and left to the first opening it made that
+        # two thirds slower.
+        self._first_drawing = Callback(
+            lambda _instr: Clock.schedule_once(self._drawn_once))
+        self.canvas.after.add(self._first_drawing)
+
+    def _drawn_once(self, _dt) -> None:
+        """Just after that first drawing: not while the canvas is drawn."""
+        if self._first_drawing is not None:
+            self.canvas.after.remove(self._first_drawing)
+            self._first_drawing = None
+            self._draw_parts(self.is_open)
 
     def _show(self, name: str) -> None:
         grid = self._grids.get(name)
@@ -39399,6 +42679,22 @@ class EmojiPanel(Concealable, BoxLayout):
         self.height = self.HEIGHT if on else 0
         self.opacity = 1 if on else 0
         self.conceal(not on)
+        if self._first_drawing is None:
+            self._draw_parts(on)
+
+    def _draw_parts(self, on: bool) -> None:
+        # 22.0: closed, its tabs and keys are not drawn at all. Kivy draws
+        # a widget at opacity 0 all the same, each frame: the closed
+        # panel's keys were two fifths of the drawing of every frame of an
+        # open chat. They stay laid out, so opening it costs what it did:
+        # only their drawing leaves the panel's canvas, and comes back in
+        # the order it was added in.
+        for part in reversed(self.children):
+            drawn = self.canvas.indexof(part.canvas) >= 0
+            if on and not drawn:
+                self.canvas.add(part.canvas)
+            elif not on and drawn:
+                self.canvas.remove(part.canvas)
 
     @property
     def is_open(self) -> bool:
@@ -46109,6 +49405,10 @@ class RemoteControlMixin:
         """This side began, or stopped, controlling theirs. Stopped there
         (Stop, their screen), it asks no more: a new ask is a new yes."""
         name = self.call_name(call.peer)
+        if on:                 # 22.0 (O): its account, from its first tick
+            self._account_begin(call, "there")
+        else:
+            self._account_end(call, "there")
         self._remote_ticks(call, on)                         # 19.0.1
         if on:
             # 21.1: the note's clock; the limit word (Data saver, "pt") at
@@ -46167,8 +49467,10 @@ class RemoteControlMixin:
             remote_log(tr("{name} began a session", name=self.call_name(
                 call.peer)) + (" " + tr("(by the access list)")
                                if kind == "away" else ""))     # 21.0
+            self._account_begin(call, "here")                   # 22.0 (O)
             self._say_control(call)
             self._refresh_call()
+            self._curtain_up(call)                      # 22.0 (CURTAIN31)
             # 19.0.1 (REMOTE191): the screen kept on; what the computer is
             # told to the side controlling it, from now on (_remote_tick).
             self.apply_keep_awake()
@@ -46194,9 +49496,11 @@ class RemoteControlMixin:
         ends it."""
         if call.lets:
             call.lets = False
+            self._curtain_down()                        # 22.0 (CURTAIN31)
             self._say_control(call)
             remote_session_kept(call.peer, call.control_kind,
-                                call.control_since, time.time())
+                                call.control_since, time.time(),
+                                self._account_end(call, "here"))  # 22.0 (O)
             remote_log(tr("{name}'s session ended after {minutes} min",
                           name=self.call_name(call.peer),
                           minutes=max(1, round((time.time() - (
@@ -46206,6 +49510,182 @@ class RemoteControlMixin:
             self._refresh_call()
         if by_hand and call.remote and not call.ended:
             self.end_call()
+
+    # -- 22.0 (CURTAIN31): the curtain over this computer --------------------
+    def _curtain_up(self, call: "Call") -> None:
+        """Control of this computer begins: with Settings › Remote access ›
+        Curtain while used from afar on, the curtain goes up, saying who
+        uses it and since when (RemoteCurtain)."""
+        self._curtain_down()
+        call.rc_curtain = None
+        if not remote_curtain_on():
+            return
+        since = time.strftime("%H:%M", time.localtime(
+            call.control_since or time.time()))
+        try:
+            curtain = RemoteCurtain(tr(
+                "In use from afar by {name} since {time}",
+                name=self.call_name(call.peer), time=since))
+            curtain.up()
+        except Exception:                  # control goes on without it
+            log.exception("remote: the curtain could not be made")
+            return
+        self.__dict__["_curtain"] = (call, curtain)
+
+    def _curtain_down(self) -> None:
+        """The curtain down at once: control ended here (and with it the
+        call, whichever way it ended), or the app closes."""
+        held = self.__dict__.pop("_curtain", None)
+        if held is not None:
+            held[0].rc_curtain = None
+            held[1].down()
+
+    def _curtain_tick(self, call: "Call") -> None:
+        """Each second while this computer is controlled (_remote_tick):
+        its curtain told that control goes on (it goes by itself when not
+        told for CURTAIN_RENEW); what became of it kept for the state word
+        ("cu"), and logged as it changes."""
+        held = self.__dict__.get("_curtain")
+        if held is None or held[0] is not call:
+            return
+        curtain = held[1]
+        curtain.renew()
+        said = curtain.said()
+        if said != call.rc_curtain:
+            call.rc_curtain = said
+            if said is not None:
+                remote_log(curtain_log_words(said, curtain.why))
+
+    # -- 22.0 (O): what a session says of itself ---------------------------
+    def _account_begin(self, call: "Call", side: str) -> None:
+        """A session begins on this side: "here", this computer controlled
+        from afar; "there", this side controlling theirs. Its account
+        starts from the numbers as they stand (one left open is ended
+        first)."""
+        self._account_end(call, side)
+        try:
+            call.rc_accounts[side] = SessionAccount(
+                side, time.monotonic(), self._account_facts(call, side))
+        except Exception:                    # the session goes on without
+            log.exception("remote: the session's account")
+
+    def _account_end(self, call: "Call", side: str) -> str:
+        """That session is over: its last lines logged; the last of them,
+        how it went, given back ('' with no account)."""
+        account = call.rc_accounts.pop(side, None)
+        if account is None:
+            return ""
+        try:
+            lines = account.end(time.monotonic(),
+                                self._account_facts(call, side))
+        except Exception:
+            log.exception("remote: the session's account")
+            return ""
+        for line in lines:
+            remote_log(line)
+        return lines[-1]
+
+    def _account_tick(self, call: "Call", now: float) -> None:
+        """Each second of a session (_remote_tick): its account read, the
+        lines due logged, and Keys › Connection said again while it is
+        open. The account only tells: a fault in it is logged once, and
+        the session goes on."""
+        try:
+            for side, account in list(call.rc_accounts.items()):
+                facts = self._account_facts(call, side)
+                for line in account.tick(now, facts):
+                    remote_log(line)
+                sheet = RemoteKeysSheet.shown
+                if side == "there" and sheet is not None and \
+                        sheet.parent is not None:
+                    sheet.show_connection(remote_connection_words(
+                        facts, account.base))
+        except Exception:
+            if not call.__dict__.get("rc_account_failed"):
+                call.rc_account_failed = True
+                log.exception("remote: the session's account")
+
+    def _account_facts(self, call: "Call", side: str) -> dict:
+        """The numbers a session's account reads (SessionAccount), the same
+        for either side: the way and its round trip; its picture as it is
+        sent ("pic"), and whether one is there yet (here: gone out; there:
+        drawn); and counts since the call began: its pictures (sent here,
+        come there), their pieces (sent here, known of there) and of them
+        those sent again (asked again there), parity sent (rebuilt there),
+        key frames asked for (of this computer here, by this side there),
+        the screen's bytes sent (here). And how their pieces came, whether
+        lost ones are asked for again, their screen's last state word."""
+        engine = call.engine
+        got = engine.account() if engine is not None else {}
+        facts = {"path": got.get("path", call.path), "rtt": got.get("rtt"),
+                 # their pieces that came: those known of, less those that
+                 # did not come at first, plus those asked for that came
+                 "heard": got.get("known", 0) - got.get("missed", 0) +
+                 got.get("back", 0), "back": got.get("back", 0),
+                 "whole": got.get("whole", 0), "lost": got.get("lost", 0),
+                 "repairs": got.get("repairs", False),
+                 "loss": got.get("their_loss", 0.0)}
+        if side == "here":
+            video = self.call_video(create=False)
+            sender = video.senders.get("s") if video is not None else None
+            facts.update(picture=self._screen_picture(got),
+                         pictured=got.get("bytes", 0) > 0,
+                         pictures=None if sender is None else sender.pictures,
+                         pieces=got.get("sent", 0),
+                         again=got.get("resent", 0),
+                         extra=got.get("parity", 0),
+                         keys=got.get("keys_theirs", 0),
+                         bytes=got.get("bytes", 0), screen=None)
+        else:
+            state = call.rc_state
+            frames = self.__dict__.get("_call_frames") or {}
+            facts.update(picture=(state or {}).get("pic"),
+                         pictured=(call.peer, "s") in frames,
+                         pictures=got.get("pictures", 0),
+                         pieces=got.get("known", 0),
+                         again=got.get("asked", 0),
+                         extra=got.get("rebuilt", 0),
+                         keys=got.get("keys_asked", 0), bytes=None,
+                         screen=None if state is None else state.get("s"))
+        return facts
+
+    def _screen_picture(self, got: dict) -> Optional[dict]:
+        """This computer's shared screen as it is sent now (`got`: its
+        engine's account): the size and rate it is coded at, its codec,
+        its ceiling and the kbit/s sent at the last check; None before its
+        first picture is coded. Told in its state word ("pic"): Keys ›
+        Connection on the side controlling it."""
+        video = self.call_video(create=False)
+        coder = video.coders.get("s") if video is not None else None
+        sent = getattr(coder, "sent", None)        # a computer's coder's
+        size = sent() if callable(sent) else None
+        if not size or got.get("ceiling") is None or \
+                coder.codec not in VIDEO_CODECS:
+            return None
+        return {"w": int(size[0]), "h": int(size[1]), "f": int(size[2]),
+                "c": coder.codec, "top": int(got["ceiling"]),
+                "kbps": round(got.get("sending") or 0)}
+
+    def remote_connection(self) -> str:
+        """Keys › Connection (remote_connection_words) for the session this
+        side controls now."""
+        call = self.call
+        if call is None:
+            return ""
+        account = call.rc_accounts.get("there")
+        return remote_connection_words(self._account_facts(call, "there"),
+                                       account.base if account else None)
+
+    def remote_details(self) -> str:
+        """Copy details: the session this side controls, as this side saw
+        it (SessionAccount.details); the connection alone before it has an
+        account."""
+        call = self.call
+        account = call.rc_accounts.get("there") if call is not None else None
+        if account is None:
+            return self.remote_connection()
+        return account.details(time.monotonic(),
+                               self._account_facts(call, "there"))
 
     def _share_screen_then(self, call: "Call", then: Callable) -> None:
         """This computer's whole screen shared in `call`, then `then()`."""
@@ -46349,8 +49829,15 @@ class RemoteControlMixin:
         """A call ended: control with it. A remote session placed here
         that dropped (not ended by a person) is placed again every
         REMOTE_RETRY_EVERY seconds for REMOTE_RETRY_FOR: their computer
-        answers again once it is back (its network, a restart)."""
+        answers again once it is back (its network, a restart). 22.0
+        (CURTAIN31): a session from afar that used this computer, over
+        however it ended, locks it where Settings says so
+        (lock_after_session_due), so that it is not left open on its desk."""
         self.stop_control(call)
+        self._account_end(call, "there")   # 22.0 (O): a session from here
+        if call.remote and not call.outgoing and call.control_since and \
+                lock_after_session_due():
+            windows_lock()
         if not (call.remote and call.outgoing):
             return
         retry = self.__dict__.get("_remote_retry")
@@ -46424,7 +49911,9 @@ class RemoteControlMixin:
             self._remote_ticks(call, False)
             return
         now = time.monotonic()
+        self._account_tick(call, now)                           # 22.0 (O)
         if call.lets:
+            self._curtain_tick(call)                    # 22.0 (CURTAIN31)
             state = self._remote_state_word(call, now)
             said, at = call.rc_said
             if state != said or now - at >= 5.0:
@@ -46510,7 +49999,8 @@ class RemoteControlMixin:
         (remote_screen_state, each second), and, read again every half
         minute, its name and number, when their grant ends (a remote
         session's; 0: when removed), whether it signs in by itself after a
-        restart (None: not known)."""
+        restart (None: not known). 22.0 (O): its screen's picture as it is
+        sent (_screen_picture)."""
         known = call.__dict__.get("rc_mine")
         if known is None or now - known[0] >= 30.0:
             until = None
@@ -46525,6 +50015,11 @@ class RemoteControlMixin:
         word = dict(known[1], op="state", s=screen, sv=DESK.users > 0,
                     pt=call.rc_pointer_out and
                     screen in ("ok", "admin", "hung"))
+        if call.rc_curtain:                             # 22.0 (CURTAIN31)
+            word["cu"] = call.rc_curtain
+        picture = self._screen_picture(call.engine.account())   # 22.0 (O)
+        if picture is not None:
+            word["pic"] = picture
         if screen == "hung":                       # 21.0 (NEXT29): End it
             word["hp"] = remote_hung_program()
         if screen != call.__dict__.get("rc_logged", "ok"):    # 21.0
@@ -46627,6 +50122,18 @@ class RemoteControlMixin:
     def set_remote_saver(self, on: bool) -> None:
         self.set_remote_view("remote_saver", bool(on))
 
+    def set_remote_curtain(self, on: bool) -> None:
+        """22.0 (CURTAIN31): Settings › Remote access › Curtain while used
+        from afar: kept, and at once for a session controlling this
+        computer now (turned on or off through that session)."""
+        save_pref("remote_curtain", bool(on))
+        call = self.call
+        if call is not None and call.lets and not call.ended:
+            if on:
+                self._curtain_up(call)
+            else:
+                self._curtain_down()
+
     def set_remote_view(self, pref: str, value) -> None:
         """Data saver, or (21.2) the size or rate asked of a computer's
         screen: kept, and told at once to one this side controls now."""
@@ -46655,6 +50162,7 @@ class RemoteControlMixin:
         if op == "limit":
             engine.screen_cap = _int(word.get("kbps"), 0, 100000) or 0
             lines, rate = word.get("h"), word.get("f")     # 21.2
+            lines = word.get("hn", lines)         # 22.0 (NATIVE32): 2160
             engine.screen_ask = (lines if lines in REMOTE_LINES else 0,
                                  rate if rate in REMOTE_RATES else 0)
             here = word.get("pt") == 1           # 21.1 (CURSOR30): theirs
@@ -46757,12 +50265,16 @@ class RemoteControlMixin:
             return
         if op == "state":
             state = sanitize_remote_state(word)
+            was = (call.rc_state or {}).get("cu")
             call.rc_state = state
             if state.get("dev"):
                 call.computer = (state["dev"], state.get("n") or "")
                 remote_computer_seen(self.keys.address, call.peer,
                                      state["dev"], state.get("n") or "",
                                      until=state.get("u"))
+            if state["cu"] and state["cu"] != was:     # 22.0 (CURTAIN31)
+                self._set_status(curtain_words(state["cu"], self.call_name(
+                    call.peer)), T.text_2 if state["cu"] == "up" else T.alert)
             self._refresh_call()
             return
         number = _int(word.get("n"), 1, 2 ** 31)
@@ -47382,6 +50894,7 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
 
     def on_stop(self) -> None:
         self.guard_closed()                       # 19.0.1 (KEEPUP)
+        self._curtain_down()                      # 22.0 (CURTAIN31)
         call = self.__dict__.get("_room_call")
         if call is not None:              # 16.1: out of a group's call
             leaving = threading.Thread(target=call.leave, daemon=True)
@@ -49824,15 +53337,24 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
         (18.1): a message that was playing stops; a video message being
         recorded stops where it is, and a voice message pauses, each kept
         for Send or Delete. One played later, during the call, is the
-        person's own choice."""
+        person's own choice. 22.0: a code's scanner closes."""
         self.voice.stop()
         self._stop_video_recording()
+        self._stop_scanning()
         self.conversation_screen.hold_for_call()
 
     def _stop_video_recording(self) -> None:
         for view in list(Window.children):
             if isinstance(view, VideoNoteSheet):
                 view.stop_here()
+
+    def _stop_scanning(self) -> None:
+        """22.0 (SCAN31): a code's scanner closes, its camera let go, when
+        a call begins (the call wants the camera) or the app leaves the
+        screen (Android gives an app out of sight no camera)."""
+        for view in list(Window.children):
+            if isinstance(view, CodeScanSheet):
+                view.dismiss()
 
     def group_call_blocker(self, peer: Optional[str]) -> Optional[str]:
         """Why group `peer` cannot have a call from here, now — or None."""
@@ -50298,6 +53820,8 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
             why = self.call_video().start(track, helper=remote)
             if track == "v" and not why:
                 self._camera_service(True)
+            if track == "s":
+                self._screen_input()
             then(why)
             self._video_plan(track)
         if IS_ANDROID and track == "s":           # 18.0: Android's yes first
@@ -50330,6 +53854,20 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
             video.stop(track)
         if track == "v":
             self._camera_service(False)
+        elif track == "s":
+            self._screen_input()
+
+    def _screen_input(self) -> None:
+        """22.0 (E): the 1-to-1 call's engine wakes this computer's shared
+        screen's coder when the side controlling it does something
+        (CallEngine.on_input): a screen long still is looked at ten times a
+        second, and input brings the full rate back at once."""
+        engine = getattr(self.call, "engine", None)
+        if engine is None:
+            return
+        video = self.call_video(create=False)
+        coder = video.coders.get("s") if video is not None else None
+        engine.on_input = getattr(coder, "input_came", None)
 
     def call_view(self, tiles: dict) -> None:
         """What the call's screen shows now ({(user, track): tile}): drawn
@@ -50441,7 +53979,8 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
 
     def _recording_picture(self, session: "CallSession") -> Optional[tuple]:
         """What a recording shows: the stage's picture (the other side's,
-        in a 1-to-1 call); (rgb, w, h), or None."""
+        in a 1-to-1 call); (rgb, w, h), or None. 22.0: a computer's
+        decoder's own rows made RGB, no larger than the recording's."""
         video = self.call_video(create=False)
         if video is None:
             return None
@@ -50453,7 +53992,8 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
         if tile is None or tile[0] == session.me.user:
             return None
         got = video.receiver.latest(video.who_of(tile[0]), tile[1])
-        return got[1:4] if got is not None and got[4] == "rgb" else None
+        return picture_rgb(got[1:], CallRecorder.SIZE) if got is not None \
+            else None
 
     def _recording_shown(self) -> None:
         """The red mark on whichever call screen is up; those who began
@@ -50476,7 +54016,8 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
             return
         video = self.call_video()
         engine.video = video.receiver
-        video.attach(engine.video_emit)
+        video.attach(engine.video_emit, engine.video_parity)    # 22.0 (F)
+        self._screen_input()                      # 22.0 (E): a share on
         self.call_media_changed()
 
     def call_media_changed(self) -> None:
@@ -52681,6 +56222,7 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
         self._went_away()
         self.conversation_screen.keep_draft()
         self._stop_video_recording()     # 18.1: nothing is recorded unseen
+        self._stop_scanning()            # 22.0: nor scanned
         if self.call is not None and not self.call.ended:
             self._start_call_watchdog()
         self._pause_call_camera()
@@ -54104,6 +57646,16 @@ def lock_after_sign_in_due() -> bool:
         return uptime() < 10 * 60 * 1000
     except (OSError, AttributeError):
         return False
+
+
+def lock_after_session_due() -> bool:
+    """22.0 (CURTAIN31): whether this computer locks as a session from
+    afar that used it ends (Settings › Remote access › The lock screen,
+    from afar › Lock when the session ends): its setting is on, and the
+    service is set up, through which the next session unlocks it from afar
+    (without it, that session would find a lock screen it cannot use)."""
+    return IS_WINDOWS and bool(load_prefs().get("desk_lock_after_session")) \
+        and service_state() is not None
 
 
 def windows_lock() -> None:

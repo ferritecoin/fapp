@@ -9,7 +9,8 @@ On every system, its logic: the records between the person's Ferritext and
 the helper, what the helper does with each (a malformed one dropped, a
 permission prompt only looked at unless the service allows more), the
 pipes' security, what the screen's state becomes, Ctrl+Alt+Del from afar,
-and the app's side (DeskClient, HelperInjector) against a stand-in helper.
+and the app's side (DeskClient, HelperInjector) against a stand-in helper;
+(22.0, CAPS32) Caps Lock where the helper types keys.
 
 On GitHub's Windows runner (GITHUB_ACTIONS), the service itself, run from
 this Python build: installed and started; its helper found on this
@@ -17,10 +18,13 @@ session as SYSTEM; the screen read through it and the pointer moved; a
 program that does not answer in front, which Windows keeps every
 program's input from, used through the helper and ended; then the lock
 screen: locked, read, Ctrl+Alt+Del pressed, the password typed, unlocked;
-then removed. These change Windows (a service, the account's password,
-the lock) and so never run on anyone's own computer. When one fails, the
-job's log gets the helper's desk.log and pictures of the screen: the
-lines after "  ! picture NAME", joined and base64-decoded, are a PNG.
+then removed; and (22.0) "aB1" typed as keys with Caps Lock on into
+another program's box, and a curtain up as the screen locks (the helper
+reads beneath it; the lock takes it down). These change Windows (a
+service, the account's password, the lock, Caps Lock) and so never run on
+anyone's own computer. When one fails, the job's log gets the helper's
+desk.log and pictures of the screen: the lines after "  ! picture NAME",
+joined and base64-decoded, are a PNG.
 """
 import base64
 import ctypes
@@ -178,7 +182,8 @@ check("a character as Unicode (KEYEVENTF_UNICODE)",
 class Layout:
     """user32's keyboard layout calls: 'A' is Shift and the A key (0x41,
     scan 0x1E); '@' is Ctrl+Alt and Q (as German keyboards); no key
-    makes '中'."""
+    makes '中'. Caps Lock off (22.0: read by joining the input of the
+    window in front, kernel32's thread too)."""
     keys = {"A": 0x0141, "@": 0x0651, "中": -1}
 
     def __getattr__(self, name):
@@ -187,10 +192,13 @@ class Layout:
                 "GetKeyboardLayout": lambda _t: 0x0407,
                 "VkKeyScanExW": lambda ch, _l: self.keys[ch],
                 "MapVirtualKeyExW": lambda vk, _m, _l: {0x41: 0x1E,
-                                                        0x51: 0x10}[vk]}[name]
+                                                        0x51: 0x10}[vk],
+                "GetCurrentThreadId": lambda: 3,
+                "AttachThreadInput": lambda _a, _b, _on: 1,
+                "GetKeyState": lambda _vk: 0}[name]
 
 
-real_dlls, M._DESK_DLLS = M._DESK_DLLS, (None, Layout(), None, None)
+real_dlls, M._DESK_DLLS = M._DESK_DLLS, (Layout(), Layout(), None, None)
 sent.clear()
 inputs.do(M.DESK_UNIT, 1, ord("A"), 0, 0, as_keys=True)
 inputs.do(M.DESK_UNIT, 0, ord("A"), 0, 0, as_keys=True)
@@ -208,6 +216,167 @@ sent.clear()
 inputs.do(M.DESK_UNIT, 1, ord("中"), 0, 0, as_keys=True)
 check("…and one no key makes, as Unicode still",
       sent and sent[0][0].u.ki.dwFlags == 0x0004)
+M._DESK_DLLS = real_dlls
+
+
+# =============================================================================
+print("\n22.0 (CAPS32): Caps Lock, where the helper types keys")
+
+
+class Keyboard:
+    """user32 and kernel32 as typed() and caps_lock() use them: a US
+    keyboard ('a' is the A key, 'A' Shift and A, '1' and '!' the 1 key, 'ß'
+    a key of its own), Caps Lock as the window in front holds it (`caps`:
+    read only while this thread is joined to that window's input, as on
+    Windows), and what went to SendInput: [(virtual key, flags)] a call."""
+    keys = {"a": 0x041, "A": 0x141, "b": 0x042, "B": 0x142, "1": 0x031,
+            "!": 0x131, "ß": 0x0DB}
+    scans = {0x41: 0x1E, 0x42: 0x30, 0x31: 0x02, 0xDB: 0x0C}
+
+    def __init__(self, caps=False, joins=True):
+        self.caps, self.joins, self.joined = caps, joins, False
+        self.asked, self.sent = [], []
+
+    def GetCurrentThreadId(self):
+        return 3
+
+    def GetForegroundWindow(self):
+        return 1
+
+    def GetWindowThreadProcessId(self, _window, _process):
+        return 7
+
+    def GetKeyboardLayout(self, _thread):
+        return 0x0409
+
+    def VkKeyScanExW(self, char, _layout):
+        return self.keys.get(char, -1)
+
+    def MapVirtualKeyExW(self, vk, _kind, _layout):
+        return self.scans[vk]
+
+    def AttachThreadInput(self, mine, theirs, on):
+        self.asked.append((mine, theirs, bool(on)))
+        if on and not self.joins:
+            return 0
+        self.joined = bool(on)
+        return 1
+
+    def GetKeyState(self, vk):
+        return int(vk == 0x14 and self.caps and self.joined)
+
+    def SendInput(self, count, array, _size):
+        self.sent.append([(array[i].u.ki.wVk, array[i].u.ki.dwFlags)
+                          for i in range(count)])
+        return count
+
+
+def typing(put, text, as_keys=True):
+    """`text` as the helper takes it from the person's Ferritext (each
+    character's record down, then up): what went to SendInput."""
+    board.sent.clear()
+    for char in text:
+        put.do(M.DESK_UNIT, 1, ord(char), 0, 0, as_keys=as_keys)
+        put.do(M.DESK_UNIT, 0, ord(char), 0, 0, as_keys=as_keys)
+    return list(board.sent)
+
+
+def press(vk):
+    return [(vk, 0), (vk, 2)]
+
+
+SHIFTED = [(0x10, 0)], [(0x10, 2)]
+real_dlls = M._DESK_DLLS
+check("a letter with an upper and a lower case, which Caps Lock turns "
+      "over: 'a', 'É', 'ж'; not '1', '中', ' ' or 'ß' (its capital is two "
+      "letters)", all(M.has_cases(c) for c in "aÉж") and
+      not any(M.has_cases(c) for c in "1中 ß"))
+board = Keyboard()
+M._DESK_DLLS = (board, board, None, None)
+put = M._DeskInput()
+got = typing(put, "aB1")
+check("Caps Lock off: as before 22.0 ('a' its key; 'B' Shift and its key; "
+      "'1' its key)", got == [press(0x41), SHIFTED[0] + press(0x42) +
+                              SHIFTED[1], press(0x31)], got)
+board = Keyboard(caps=True)
+M._DESK_DLLS = (board, board, None, None)
+put = M._DeskInput()
+got = typing(put, "aB1!ß")
+check("Caps Lock on there: a letter's Shift turned over ('a' is Shift and "
+      "A, 'B' is B alone), so the window gets \"aB\"; '1', '!' and 'ß' as "
+      "they were", got == [SHIFTED[0] + press(0x41) + SHIFTED[1],
+                           press(0x42), press(0x31),
+                           SHIFTED[0] + press(0x31) + SHIFTED[1],
+                           press(0xDB)], got)
+check("…read as the window in front holds it: this thread joined to that "
+      "window's input, and left at once",
+      board.asked[:2] == [(3, 7, True), (3, 7, False)] and not board.joined,
+      board.asked)
+check("…once for a run of typing: joining sets that window's keys afresh, "
+      "which must not happen while it still reads the keys sent",
+      len(board.asked) == 2, board.asked)
+board.caps = False                      # turned off there, nothing typing
+put._sent_at -= M.DESK_CAPS_QUIET       # a pause
+got = typing(put, "a")
+check("…read afresh after a pause of DESK_CAPS_QUIET (half a second)",
+      got == [press(0x41)] and len(board.asked) == 4, (got, board.asked))
+board.sent.clear()
+put.do(M.DESK_KEY, 1, 0x14, 0x3A, 0, as_keys=True)    # the session's own
+put.do(M.DESK_KEY, 1, 0x14, 0x3A, 0, as_keys=True)    # Caps Lock, its key
+put.do(M.DESK_KEY, 0, 0x14, 0x3A, 0, as_keys=True)    # held a moment
+board.caps = True                                     # as Windows turns it
+got = typing(put, "aB")
+check("the session's own Caps Lock pressed (a key held repeats its press): "
+      "counted once, and what is typed at once after it follows it",
+      got == [SHIFTED[0] + press(0x41) + SHIFTED[1], press(0x42)] and
+      len(board.asked) == 4, (got, board.asked))
+put.do(M.DESK_KEY, 1, 0xA0, 0x2A, 0, as_keys=True)    # Shift held there
+got = typing(put, "Ba")
+check("a capital typed with the controlling keyboard's Shift held there, "
+      "Caps Lock on: that Shift let go around its key and held again after; "
+      "kept as it is for a letter that needs it",
+      got == [[(0xA0, 2)] + press(0x42) + [(0xA0, 0)], press(0x41)], got)
+board.caps = False
+put._sent_at -= M.DESK_CAPS_QUIET
+got = typing(put, "B")
+check("…Caps Lock off: its key alone, the Shift held there doing it (21.0 "
+      "pressed it again and let it go, under the controlling keyboard)",
+      got == [press(0x42)], got)
+put.do(M.DESK_KEY, 0, 0xA0, 0x2A, 0, as_keys=True)
+board.caps = True
+put._sent_at -= M.DESK_CAPS_QUIET
+asked = len(board.asked)
+got = typing(put, "a", as_keys=False)
+check("on the person's desktop, characters as themselves (Caps Lock does "
+      "not touch them), and Caps Lock is not read there",
+      got == [[(0, 0x0004)], [(0, 0x0006)]] and len(board.asked) == asked,
+      got)
+said, real_log = [], M._desk_log
+M._desk_log = said.append
+if not hasattr(ctypes, "get_last_error"):           # Windows' own, here
+    ctypes.get_last_error = lambda: 5                    # ERROR_ACCESS_DENIED
+board = Keyboard(caps=True, joins=False)
+M._DESK_DLLS = (board, board, None, None)
+put = M._DeskInput()
+got = typing(put, "a")
+put._sent_at -= M.DESK_CAPS_QUIET
+got += typing(put, "a")
+check("Windows refusing the join: Caps Lock taken as off, as before 22.0, "
+      "and the helper's log says so once",
+      got == [press(0x41)] * 2 and len(said) == 1 and "Caps Lock" in said[0],
+      (got, said))
+M._desk_log = real_log
+board = Keyboard(caps=True)
+M._DESK_DLLS = (board, board, None, None)
+put = M._DeskInput()
+put.do(M.DESK_MOVE, 0, 0, 100, 100)              # the pointer, just now
+began = time.monotonic()
+got = typing(put, "a")
+waited = time.monotonic() - began
+check("never read yet, just after other input: the helper waits out "
+      "DESK_CAPS_QUIET, then reads it",
+      got == [SHIFTED[0] + press(0x41) + SHIFTED[1]] and
+      waited >= M.DESK_CAPS_QUIET * 0.8, (got, waited))
 M._DESK_DLLS = real_dlls
 
 
@@ -377,6 +546,21 @@ check("set up: its version, and permission prompts off unless turned on",
 if sys.platform != "win32":
     check("not on Windows: Settings says so, and nothing is locked at a "
           "sign-in", M.service_why_not() and not M.lock_after_sign_in_due())
+real_state, real_windows = M.service_state, M.IS_WINDOWS
+M.IS_WINDOWS = True
+M.save_pref("desk_lock_after_session", True)
+M.service_state = lambda reg=None: None
+without = M.lock_after_session_due()
+M.service_state = lambda reg=None: {"version": M.APP_VERSION,
+                                    "prompts": False}
+with_it = M.lock_after_session_due()
+M.save_pref("desk_lock_after_session", False)
+off = M.lock_after_session_due()
+M.service_state, M.IS_WINDOWS = real_state, real_windows
+check("22.0 (CURTAIN31): Lock when the session ends, only with its setting "
+      "on and the service set up (the next session unlocks it from afar; "
+      "without the service it could not)",
+      with_it and not without and not off, (with_it, without, off))
 real_exe, M.built_exe = M.built_exe, lambda: None
 real_windows, M.IS_WINDOWS = M.IS_WINDOWS, True
 check("the Python file does not set it up: it says why (its folders can be "
@@ -419,6 +603,133 @@ if sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS") == "true":
           "window (it opened one, and without OpenGL 2 waited on Kivy's "
           "error box: build run 168)", ended and outcome.exists(),
           "did not end in 2 minutes" if not ended else "no outcome")
+
+
+# =============================================================================
+print("\n22.0 (CAPS32): Caps Lock on there, \"aB1\" typed as keys, on Windows")
+#: A text box as a window of its own, of another program (its keys are its
+#: own thread's, as the lock screen's are LogonUI's), put in front: a popup
+#: with a border, so that no menu opens for the Alt key that lets it come in
+#: front. It writes its window's number to the file it is given.
+CAPS_BOX = (
+    "import ctypes, sys\n"
+    "from ctypes import wintypes\n"
+    "u = ctypes.WinDLL('user32', use_last_error=True)\n"
+    "H, M = ctypes.c_void_p, ctypes.POINTER(wintypes.MSG)\n"
+    "u.CreateWindowExW.restype = H\n"
+    "u.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, "
+    "wintypes.LPCWSTR, wintypes.DWORD] + [ctypes.c_int] * 4 + [H] * 4\n"
+    "u.ShowWindow.argtypes = [H, ctypes.c_int]\n"
+    "u.SetForegroundWindow.argtypes = [H]\n"
+    "u.SetFocus.restype = H\n"
+    "u.SetFocus.argtypes = [H]\n"
+    "u.keybd_event.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte, "
+    "wintypes.DWORD, ctypes.c_size_t]\n"
+    "u.GetMessageW.argtypes = [M, H, ctypes.c_uint, ctypes.c_uint]\n"
+    "u.TranslateMessage.argtypes = [M]\n"
+    "u.DispatchMessageW.restype = ctypes.c_ssize_t\n"
+    "u.DispatchMessageW.argtypes = [M]\n"
+    "box = u.CreateWindowExW(0, 'EDIT', '', 0x90800000, 200, 200, 600, 120, "
+    "None, None, None, None)\n"
+    "u.ShowWindow(box, 5)\n"
+    "u.keybd_event(0x12, 0, 0, 0)\n"
+    "u.SetForegroundWindow(box)\n"
+    "u.keybd_event(0x12, 0, 2, 0)\n"
+    "u.SetFocus(box)\n"
+    "open(sys.argv[1], 'w').write(str(box))\n"
+    "m = wintypes.MSG()\n"
+    "while u.GetMessageW(ctypes.byref(m), None, 0, 0) > 0:\n"
+    "    u.TranslateMessage(ctypes.byref(m))\n"
+    "    u.DispatchMessageW(ctypes.byref(m))\n")
+
+
+def caps_typed():
+    """The helper's own typing (_DeskInput, in this process), as it types a
+    locked screen's password, into a text box of another program in front,
+    Caps Lock turned on by its key pressed from afar: the box holds "aB1",
+    typed at once after that press and again after a pause (Caps Lock read
+    afresh from the window); Caps Lock put back as it was."""
+    from ctypes import wintypes
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    H = ctypes.c_void_p
+    user32.GetForegroundWindow.restype = H
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowThreadProcessId.argtypes = [
+        H, ctypes.POINTER(wintypes.DWORD)]
+    user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+    user32.SendMessageTimeoutW.argtypes = [
+        H, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_uint,
+        ctypes.c_uint, ctypes.POINTER(ctypes.c_size_t)]
+    told = Path(tempfile.mkdtemp(prefix="fext-caps-")) / "box.txt"
+    box = subprocess.Popen([sys.executable, "-c", CAPS_BOX, str(told)])
+    put, was, thread, hwnd = M._DeskInput(), None, 0, 0
+
+    def front() -> int:
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(user32.GetForegroundWindow(),
+                                        ctypes.byref(pid))
+        return pid.value
+
+    def text() -> str:
+        """The box's text (WM_GETTEXT, at most two seconds' wait)."""
+        buffer, done = ctypes.create_unicode_buffer(64), ctypes.c_size_t()
+        user32.SendMessageTimeoutW(H(hwnd), 0x000D, 64, buffer, 0x0002, 2000,
+                                   ctypes.byref(done))
+        return buffer.value
+
+    def type_out() -> None:
+        for char in "aB1":
+            put.do(M.DESK_UNIT, 1, ord(char), 0, 0, as_keys=True)
+            put.do(M.DESK_UNIT, 0, ord(char), 0, 0, as_keys=True)
+
+    def caps_key() -> None:
+        put.do(M.DESK_KEY, 1, 0x14, 0x3A, 0, as_keys=True)
+        put.do(M.DESK_KEY, 0, 0x14, 0x3A, 0, as_keys=True)
+    try:
+        made = wait(lambda: told.exists() and
+                    told.read_text().strip().isdigit(), 20)
+        hwnd = int(told.read_text().strip()) if made else 0
+        in_front = made and wait(lambda: front() == box.pid, 20)
+        check("a text box of another program's window, in front",
+              in_front, f"window {hwnd or 'not made'}; in front: process "
+              f"{front()}, the box's {box.pid}")
+        if not in_front:
+            return
+        thread = user32.GetWindowThreadProcessId(H(hwnd), None)
+        was = put.caps_lock(thread)
+        if not was:
+            caps_key()
+        type_out()                             # at once after its press
+        first = wait(lambda: text() == "aB1", 5)
+        time.sleep(M.DESK_CAPS_QUIET + 0.3)
+        type_out()                             # read afresh, after a pause
+        both = wait(lambda: text() == "aB1aB1", 5)
+        check("Caps Lock on there, \"aB1\" typed as keys: the box holds "
+              "\"aB1\", typed at once after Caps Lock was pressed and again "
+              "after a pause (read afresh from the window)",
+              first and both and put._caps is True,
+              (text(), "Caps Lock was " + ("on" if was else "off"),
+               put._caps))
+    finally:
+        if was is False:
+            caps_key()
+        if was is not None:
+            time.sleep(M.DESK_CAPS_QUIET + 0.3)
+            again = M._DeskInput().caps_lock(thread)
+            check("…Caps Lock put back as it was", again == was,
+                  (was, again))
+        box.kill()
+
+
+if sys.platform != "win32":
+    print("  (Windows only: the Devices workflow's Windows job runs this "
+          "part)")
+elif os.environ.get("GITHUB_ACTIONS") != "true":
+    print("  (only on GitHub's Windows runner: it turns Caps Lock on and "
+          "off)")
+else:
+    caps_typed()
 
 
 # =============================================================================
@@ -587,6 +898,35 @@ else:
                                 capture_output=True).returncode == 0
         check("the runner's account given a password (to unlock with)",
               set_ok)
+        # 22.0 (CURTAIN31): a curtain up as the screen locks. The helper
+        # reads the desktop beneath it; the lock screen (Windows' own
+        # desktop in front) takes it down by itself, at once.
+        cover = None
+        if M.windows_build() >= M.CURTAIN_BUILD:
+            plain = shot()
+            cover = M.RemoteCurtain("In use from afar by a check")
+            cover.up()
+            wait(lambda: cover.said() is not None, 10)
+            time.sleep(0.5)                       # drawn and composed
+            covered = shot()
+            spots = [(y * plain[0] + x) * 4 for x in range(
+                0, plain[0], max(1, plain[0] // 16)) for y in range(
+                40, plain[1], max(1, plain[1] // 12))] if plain else []
+            alike = sum(plain[2][at:at + 3] == covered[2][at:at + 3]
+                        for at in spots) / max(1, len(spots)) \
+                if plain and covered and plain[:2] == covered[:2] else 0
+            beneath = "none read" if not plain else "one colour" \
+                if blank(plain) else "read"
+            check("22.0 (CURTAIN31): a curtain up, the helper reads the "
+                  "desktop beneath it, not the curtain",
+                  cover.said() == "up" and not blank(plain) and
+                  alike >= 0.9,
+                  f"it said {cover.said()!r} ({cover.why or 'no reason'}); "
+                  f"the desktop before it: {beneath}; {alike:.0%} of "
+                  f"{len(spots)} points alike with it up")
+            if cover.said() == "up" and alike < 0.9:
+                picture("without the curtain", plain)
+                picture("with the curtain up", covered)
         got = M.DESK.grab(True)
         before = ctypes.string_at(got[3], got[1] * got[2] * 4) if got \
             else b""
@@ -595,6 +935,15 @@ else:
                       M.DESK_LOCKED, 20)
         check("locked: the helper follows Windows onto the lock screen",
               locked, M.DESK.state())
+        if cover is not None:
+            check("22.0 (CURTAIN31): …and the curtain went down by itself "
+                  "as Windows' own screen came in front (whoever is at the "
+                  "computer gets it back)",
+                  wait(lambda: cover.said() == "off", 3) and
+                  cover.why == "desktop",
+                  f"it said {cover.said()!r} ({cover.why or 'no reason'}); "
+                  f"the helper sees {M.DESK.state()}")
+            cover.down()
         time.sleep(8.0)                  # its picture slides in, settles
         got = M.DESK.grab(True)
         if got:

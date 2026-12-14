@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory;
 import com.google.zxing.BinaryBitmap;
 import com.google.zxing.DecodeHintType;
 import com.google.zxing.LuminanceSource;
+import com.google.zxing.PlanarYUVLuminanceSource;
 import com.google.zxing.RGBLuminanceSource;
 import com.google.zxing.common.HybridBinarizer;
 import com.google.zxing.qrcode.QRCodeReader;
@@ -18,6 +19,10 @@ import java.util.Map;
  * people verify each other (11.0): the camera app takes the photo, this
  * finds the code in it (ZXing), on a copy no more than 1600 pixels across.
  * A code drawn light on dark is read too.
+ *
+ * 22.0 (SCAN31): and in the camera's own pictures, for the scanner inside
+ * the app (main.py: CodeScanSheet), which hands over the square to aim at
+ * as luminance, a byte a pixel (readLuminance).
  */
 public final class QrReader {
     private QrReader() {
@@ -47,7 +52,23 @@ public final class QrReader {
         int[] pixels = new int[w * h];
         bitmap.getPixels(pixels, 0, w, 0, 0, w, h);
         bitmap.recycle();
-        LuminanceSource source = new RGBLuminanceSource(w, h, pixels);
+        return find(new RGBLuminanceSource(w, h, pixels));
+    }
+
+    /** 22.0 (SCAN31): the text of the QR code in a picture's luminance,
+     * or null. `y` holds w x h samples, a row after another from the top,
+     * as a camera's Y plane holds them: the scanner's square of each third
+     * picture (main.py: CodeScanSheet). */
+    public static String readLuminance(byte[] y, int w, int h) {
+        if (y == null || w <= 0 || h <= 0 || y.length < w * h) {
+            return null;
+        }
+        return find(new PlanarYUVLuminanceSource(y, w, h, 0, 0, w, h,
+                false));
+    }
+
+    /** The code in `source`, or else in it light on dark; null for none. */
+    private static String find(LuminanceSource source) {
         Map<DecodeHintType, Object> hints =
                 new EnumMap<DecodeHintType, Object>(DecodeHintType.class);
         hints.put(DecodeHintType.TRY_HARDER, Boolean.TRUE);

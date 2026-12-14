@@ -27,7 +27,7 @@ SUITES = ("test_service", "test_core", "test_flows", "test_design",
           "test_security", "test_conference", "test_notify",
           "test_gestures", "test_touch", "test_privacy", "test_screen",
           "test_backup", "test_video", "test_videomsg", "playthrough",
-          "e2e_remote",
+          "e2e_remote", "e2e_link",
           # 21.0: last, for on GitHub's Windows it locks the screen.
           "test_winservice")
 #: Suites that open no window (as build-apk.yml runs them).

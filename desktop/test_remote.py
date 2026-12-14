@@ -16,13 +16,24 @@ the computer's real injector: on X11 (Xvfb) it moves the pointer, holds a
 button and a key and types into a window; on Windows (the Devices
 workflow) it moves the cursor and reads it back. And (21.2) a controller's
 own keyboard over their picture: real keys on X11, and on Windows typing
-as Windows gives it to a window (WM_CHAR).
+as Windows gives it to a window (WM_CHAR). And (22.0, CURTAIN31) the
+curtain over a computer used from afar: against a stand-in Windows (its
+window, its hooks' rule, the desktop it watches, every way it goes down),
+in the two apps (up and down with control, the side controlling told, the
+lock as a session ends), and on Windows for real (gdigrab reads the screen
+beneath it; the session's pointer and click go through; it goes with its
+process). And (22.0, O) what a session says of itself: its account's lines
+with its numbers driven by hand (once each, the ceiling's and the way's
+ten seconds apart, no picture yet, its end), and in the two apps each
+side's log, the line kept with the session, Keys › Connection said again
+each second, and Copy details without a name, address or key.
 """
 import ctypes
 import ctypes.util
 import importlib.util
 import json
 import os
+import queue
 import socket
 import struct
 import subprocess
@@ -603,6 +614,534 @@ for e in pair.values():
     e.join(timeout=2)
 
 
+# ---- 22.0 (CURTAIN31): the curtain ----------------------------------------------
+print("\n22.0 (CURTAIN31): the curtain, against a stand-in Windows")
+
+
+class CurtainWindows:
+    """user32, kernel32 and gdi32 as the curtain uses them. Its window and
+    hooks are kept (`made`, `hooks`: handle -> (kind, procedure)), each
+    call it made in order (`done`); the desktop in front (`desktop`: its
+    name, None for one a person's program cannot open); its thread's
+    messages from a queue: a timer's each CURTAIN_CHECK, WM_QUIT once
+    posted; the keys and buttons someone holds there (`held`), and what
+    was put in ([(kind, virtual key, flags)] a call; `takes_input`)."""
+
+    def __init__(self, desktop="Default"):
+        self.desktop, self.done, self.hooks = desktop, [], {}
+        self.windows = set()
+        self.keeps_out, self.lets_hook, self.affinity = True, True, 0
+        self.made, self.messages = None, queue.Queue()
+        self.held, self.put_in, self.takes_input = set(), [], True
+
+    def GetCurrentThreadId(self):
+        return 4242
+
+    def GetModuleHandleW(self, _name):
+        return 0x400000
+
+    def PeekMessageW(self, *_a):
+        return 0
+
+    def RegisterClassExW(self, ref):
+        self.done.append(("class", ref._obj.lpszClassName))
+        return 0xC001
+
+    def UnregisterClassW(self, name, _module):
+        self.done.append(("unclass", name))
+        return 1
+
+    def CreateWindowExW(self, ex, _kind, _title, style, x, y, w, h, *_a):
+        self.made = {"ex": ex, "style": style, "box": (x, y, w, h)}
+        self.windows.add(0x77)
+        self.done.append(("window",))
+        return 0x77
+
+    def SetLayeredWindowAttributes(self, _hwnd, _key, alpha, flags):
+        self.done.append(("opaque", alpha, flags))
+        return 1
+
+    def SetWindowDisplayAffinity(self, _hwnd, affinity):
+        self.done.append(("affinity", affinity))
+        self.affinity = affinity if self.keeps_out else 0
+        return int(self.keeps_out)
+
+    def GetWindowDisplayAffinity(self, _hwnd, ref):
+        ref._obj.value = self.affinity
+        return 1
+
+    def SetWindowsHookExW(self, kind, procedure, _module, thread):
+        if not self.lets_hook:
+            return 0
+        handle = 0x900 + len(self.done)
+        self.hooks[handle] = (kind, procedure)
+        self.done.append(("hook", kind, thread))
+        return handle
+
+    def UnhookWindowsHookEx(self, handle):
+        self.hooks.pop(handle, None)
+        self.done.append(("unhook", handle))
+        return 1
+
+    def CallNextHookEx(self, *_a):
+        return 0
+
+    def SetWindowPos(self, _hwnd, _after, _x, _y, _w, _h, flags):
+        self.done.append(("place", flags))
+        return 1
+
+    def IsWindow(self, hwnd):
+        return hwnd in self.windows
+
+    def DestroyWindow(self, hwnd):
+        self.windows.discard(hwnd)
+        self.done.append(("gone",))
+        return 1
+
+    def SetTimer(self, *_a):
+        return 1
+
+    def KillTimer(self, *_a):
+        return 1
+
+    def GetMessageW(self, ref, *_a):
+        try:
+            message = self.messages.get(timeout=M.CURTAIN_CHECK)
+        except queue.Empty:
+            message = 0x0113                                    # WM_TIMER
+        if message == 0x0012:                                   # WM_QUIT
+            return 0
+        ref._obj.message, ref._obj.hWnd = message, None
+        return 1
+
+    def DispatchMessageW(self, _ref):
+        return 0
+
+    def PostThreadMessageW(self, _thread, message, _w, _l):
+        self.messages.put(message)
+        return 1
+
+    def GetSystemMetrics(self, index):
+        return {76: -1920, 77: 0, 78: 3840, 79: 1080}.get(index, 1080)
+
+    def OpenInputDesktop(self, *_a):
+        return 0x51 if self.desktop else 0
+
+    def GetThreadDesktop(self, _thread):
+        return 0x52
+
+    def CloseDesktop(self, _desk):
+        return 1
+
+    def GetUserObjectInformationW(self, desk, _kind, found, _size, _need):
+        found.value = self.desktop if desk == 0x51 else "Default"
+        return 1
+
+    def SetThreadDpiAwarenessContext(self, _context):
+        return 1
+
+    def GetAsyncKeyState(self, vk):
+        return -0x8000 if vk in self.held else 0       # SHORT, its top bit
+
+    def SendInput(self, count, array, _size):
+        self.done.append(("input",))
+        self.put_in.append([
+            (array[i].type, array[i].u.ki.wVk, array[i].u.ki.dwFlags)
+            if array[i].type == 1 else
+            (array[i].type, None, array[i].u.mi.dwFlags)
+            for i in range(count)])
+        return count if self.takes_input else 0
+
+
+def curtain(stand_in=None, build=19041):
+    """A curtain over a stand-in Windows, put up: (it, its Windows)."""
+    stand_in = stand_in or CurtainWindows()
+    made = M.RemoteCurtain("In use from afar by alice since 14:05",
+                           dlls=(stand_in, stand_in, stand_in), build=build)
+    made.up()
+    wait_until(lambda: made.said() is not None, 3)
+    return made, stand_in
+
+
+def gone(stand_in):
+    """Its window and hooks gone, and its window's class with it."""
+    return not stand_in.hooks and not stand_in.windows and \
+        stand_in.done[-1][0] == "unclass"
+
+
+real_check, real_renew = M.CURTAIN_CHECK, M.CURTAIN_RENEW
+M.CURTAIN_CHECK = 0.05                     # its thread's look, quicker here
+M.CURTAIN_RENEW = 60.0                     # (but where that is checked)
+cover, stand_in = curtain()
+check("it goes up (Windows 10 2004 or later)", cover.said() == "up",
+      (cover.said(), cover.why))
+ex = stand_in.made["ex"]
+check("its window: above all others, in no list of windows, never taking "
+      "the keyboard, and letting every click through (layered and "
+      "transparent: the session's own clicks land on the windows beneath); "
+      "a popup over the whole virtual screen, every screen",
+      ex & 0x08 and ex & 0x80 and ex & 0x08000000 and ex & 0x00080000 and
+      ex & 0x20 and stand_in.made["style"] == 0x80000000 and
+      stand_in.made["box"] == (-1920, 0, 3840, 1080), stand_in.made)
+steps = [step[0] for step in stand_in.done]
+place = stand_in.done[steps.index("place")] if "place" in steps else (0, 0)
+check("…opaque, kept out of every copy of the screen "
+      "(WDA_EXCLUDEFROMCAPTURE, so gdigrab and the helper read what is "
+      "beneath), its hooks on, and "
+      "only then shown, without taking the keyboard",
+      ("opaque", 255, 2) in stand_in.done and ("affinity", 0x11) in
+      stand_in.done and steps.index("affinity") < steps.index("hook") <
+      steps.index("place") and place[1] & 0x0040 and place[1] & 0x0010,
+      stand_in.done)
+check("…the keyboard's and the mouse's low-level hooks (WH_KEYBOARD_LL, "
+      "WH_MOUSE_LL), for every thread",
+      sorted(kind for kind, _p in stand_in.hooks.values()) == [13, 14] and
+      all(step[2] == 0 for step in stand_in.done if step[0] == "hook"),
+      stand_in.done)
+TYPES = M._curtain_types()
+by_kind = {kind: procedure for kind, procedure in stand_in.hooks.values()}
+key_event, mouse_event = TYPES.KBDLLHOOKSTRUCT(vkCode=0x41), \
+    TYPES.MSLLHOOKSTRUCT()
+
+
+def hooked(kind, event, flags, code=0):
+    """The hook called as Windows calls it: 1 dropped, 0 passed on."""
+    event.flags = flags
+    return by_kind[kind](code, 0x0100, ctypes.addressof(event))
+
+
+check("the hooks' rule, called as Windows calls it: the computer's own key "
+      "and mouse dropped; the session's (SendInput: flagged as put in, from "
+      "this process or the service's helper) passed on",
+      [hooked(13, key_event, flags) for flags in (0, 0x10, 0x12)] +
+      [hooked(14, mouse_event, flags) for flags in (0, 0x01, 0x03)] ==
+      [1, 0, 0, 1, 0, 0])
+check("…and an event that is not one to act on (a code other than "
+      "HC_ACTION) passed on unread",
+      hooked(13, key_event, 0, code=-1) == 0 and
+      hooked(14, mouse_event, 0, code=3) == 0 and
+      not M.curtain_drops(1, 0, 0x10))
+first = sorted(stand_in.hooks)
+real_rehook, M.CURTAIN_REHOOK = M.CURTAIN_REHOOK, 0.2
+check("its hooks put on again every CURTAIN_REHOOK (Windows takes off one "
+      "that was slow, without a word), the new ones before the old go",
+      wait_until(lambda: sorted(stand_in.hooks) != first, 2) and
+      len(stand_in.hooks) == 2 and ("unhook", first[0]) in stand_in.done)
+M.CURTAIN_REHOOK = real_rehook
+places = sum(1 for step in stand_in.done if step[0] == "place")
+check("…and itself put above every other window again, twice a second "
+      "here (the taskbar, clicked, comes above it)",
+      wait_until(lambda: sum(1 for step in stand_in.done
+                             if step[0] == "place") >= places + 2, 2))
+stand_in.desktop = "Winlogon"                  # Ctrl+Alt+Del, the lock screen
+check("Windows' own screen in front (another desktop: Ctrl+Alt+Del, the "
+      "lock screen, a permission prompt): down at once, its window and "
+      "hooks with it, and said so",
+      wait_until(lambda: cover.said() == "off", 1) and
+      cover.why == "desktop" and
+      gone(stand_in), (cover.said(), cover.why, stand_in.done[-3:]))
+stand_in.desktop = "Default"
+time.sleep(0.2)
+check("…and it stays down, the screen the person's again, until control "
+      "begins again", cover.said() == "off" and not stand_in.windows)
+stand_in = CurtainWindows(desktop=None)        # control begins locked
+cover = M.RemoteCurtain("x", dlls=(stand_in,) * 3, build=19041)
+cover.up()
+time.sleep(0.3)
+check("control begun on the lock screen (a desktop this computer's programs "
+      "cannot open): the curtain waits, nothing shown, nothing said",
+      cover.said() is None and stand_in.made is None and
+      not stand_in.hooks, (cover.said(), stand_in.done))
+stand_in.desktop = "Default"                    # unlocked from afar
+check("…and goes up once the person's desktop is shown (unlocked from afar)",
+      wait_until(lambda: cover.said() == "up", 1), cover.said())
+stand_in.desktop = None                         # locked again
+check("…then down at once as it locks again, and for good",
+      wait_until(lambda: cover.said() == "off", 1) and
+      cover.why == "desktop" and gone(stand_in), (cover.said(), cover.why))
+stand_in = CurtainWindows(desktop=None)
+cover = M.RemoteCurtain("x", dlls=(stand_in,) * 3, build=19041)
+cover.up()
+time.sleep(0.2)
+cover.down()
+cover.join(2)
+check("…control ended while it waits: it never goes up",
+      cover.said() == "no" and cover.why == "control" and
+      stand_in.made is None, (cover.said(), cover.why))
+stand_in = CurtainWindows()
+stand_in.held = {0xA0}                         # someone holds left Shift
+cover, stand_in = curtain(stand_in)
+steps = [step[0] for step in stand_in.done]
+check("a key held at the computer as it rises (its letting go would be "
+      "dropped, and the session's typing come out shifted): let go of, by "
+      "exactly one key-up put in, once its hooks are on and before it shows",
+      cover.said() == "up" and stand_in.put_in == [[(1, 0xA0, 0x2)]] and
+      steps.index("hook") < steps.index("input") < steps.index("place"),
+      (stand_in.put_in, steps))
+cover.down()
+cover, stand_in = curtain()
+check("…nothing held: nothing put in", cover.said() == "up" and
+      stand_in.put_in == [], stand_in.put_in)
+cover.down()
+stand_in = CurtainWindows()
+stand_in.held = {0xA5, 0x5B, 0x01}           # right Alt, Windows, a button
+cover, stand_in = curtain(stand_in)
+check("…an Alt or a Windows key let go after a press of a key no keyboard "
+      "has (vkE8: alone, Windows would take it for a tap and open the "
+      "Start menu or a menu bar); a mouse button held let go too (the "
+      "session's moves would be drags)",
+      stand_in.put_in == [[(1, 0xE8, 0), (1, 0xE8, 0x2), (1, 0xA5, 0x3),
+                           (1, 0x5B, 0x3), (0, None, 0x0004)]],
+      stand_in.put_in)
+cover.down()
+stand_in = CurtainWindows()
+stand_in.held, stand_in.takes_input = {0xA2}, False
+cover, stand_in = curtain(stand_in)
+check("…Windows refusing to let go: the curtain goes up all the same",
+      cover.said() == "up" and len(stand_in.put_in) == 1, cover.said())
+cover.down()
+cover, stand_in = curtain()
+began = time.monotonic()
+cover.down()
+check("control ended (Stop, released, the screen no longer shared, the "
+      "call ended or lost: all end control): down at once",
+      wait_until(lambda: cover.said() == "off", 1) and
+      cover.why == "control" and
+      gone(stand_in) and time.monotonic() - began < 0.5,
+      (cover.said(), cover.why, time.monotonic() - began))
+M.CURTAIN_RENEW = 0.4
+cover, stand_in = curtain()
+began = time.monotonic()
+while time.monotonic() - began < 0.8:
+    cover.renew()
+    time.sleep(0.05)
+renewed = cover.said()
+check("the session says each second that control goes on: renewed, it "
+      "stays up; not renewed for CURTAIN_RENEW (Ferritext hung, or control "
+      "ended a way not foreseen), it goes by itself",
+      renewed == "up" and wait_until(lambda: cover.said() == "off", 2) and
+      cover.why == "renew" and gone(stand_in), (renewed, cover.why))
+M.CURTAIN_RENEW = 60.0
+cover, stand_in = curtain()
+stand_in.windows.clear()                    # closed by another program
+check("its window closed by something else: its hooks go with it",
+      wait_until(lambda: cover.said() == "off", 1) and
+      cover.why == "closed" and
+      not stand_in.hooks, (cover.said(), cover.why))
+cover, stand_in = curtain(build=18363)
+check("before Windows 10 2004 (which would black it out of the session's "
+      "own picture instead): no curtain at all, and said so",
+      cover.said() == "no" and cover.why == "old" and stand_in.made is None,
+      (cover.said(), cover.why))
+refusing = CurtainWindows()
+refusing.keeps_out = False
+cover, stand_in = curtain(refusing)
+check("Windows not keeping it out of copies: not shown (it would blank the "
+      "session's own picture), made undone, and said so",
+      cover.said() == "no" and cover.why == "refused" and
+      "place" not in [step[0] for step in stand_in.done] and
+      gone(stand_in), (cover.said(), cover.why, stand_in.done))
+refusing = CurtainWindows()
+refusing.lets_hook = False
+cover, stand_in = curtain(refusing)
+check("Windows not letting it hold the keyboard and mouse: not shown, and "
+      "said so", cover.said() == "no" and cover.why == "hooks" and
+      "place" not in [step[0] for step in stand_in.done] and
+      gone(stand_in), (cover.said(), cover.why))
+early = M.RemoteCurtain("x", dlls=(CurtainWindows(),) * 3, build=19041)
+early.down()                                     # control over before it
+early.up()                                       # began to rise
+early.join(2)
+check("taken down before its thread began: it never goes up",
+      early.said() == "no" and early.why == "control" and
+      early.dlls[0].made is None, (early.said(), early.why))
+M.CURTAIN_CHECK, M.CURTAIN_RENEW = real_check, real_renew
+said_states = [M.sanitize_remote_state({"cu": value})["cu"]
+               for value in ("up", "no", "off", "down", 1, None)]
+check("what the side controlling is told of it, checked as read: \"up\", "
+      "\"no\" (could not go up), \"off\" (went down there), nothing else",
+      said_states == ["up", "no", "off", None, None, None], said_states)
+unset = M.remote_curtain_on()
+M.save_pref("remote_curtain", True)
+turned = M.remote_curtain_on()
+M.save_pref("remote_curtain", False)
+check("Settings' switch: off unless turned on, and on Windows only",
+      not unset and turned is M.IS_WINDOWS, (unset, turned))
+
+
+# ---- 22.0 (O): a session says what happened to it ------------------------------
+print("\n22.0 (O): a session's account, its numbers driven by hand")
+
+
+def numbers(**kw):
+    """What a session's account reads in a second (_account_facts), for a
+    session in which nothing has come or gone yet; the rest set by hand."""
+    out = dict(path="relay", rtt=142.0, pictured=False, picture=None,
+               pictures=0, pieces=0, again=0, extra=0, keys=0, bytes=0,
+               loss=0.0, heard=0, back=0, whole=0, lost=0, repairs=True,
+               screen="ok")
+    out.update(kw)
+    return out
+
+
+def ticks(account, first, last, **kw):
+    """The account read each second from `first` to `last` (the same
+    numbers each time): its lines, each with its second."""
+    said = []
+    for t in range(first, last + 1):
+        said += [(t, line) for line in account.tick(float(t), numbers(**kw))]
+    return said
+
+
+PIC = {"w": 2560, "h": 1440, "f": 30, "c": "h264", "top": 1500, "kbps": 900}
+WAY = "Through the relay · 142 ms"
+there = M.SessionAccount("there", 100.0, numbers(keys=2))
+said = ticks(there, 100, 111, keys=4)
+check("the side controlling: nothing said while no picture has come, for "
+      "twelve seconds", said == [], said)
+said = ticks(there, 112, 120, keys=6)
+check("…then one line, once: no picture, nothing of it heard, the key "
+      "frames asked for in the session (not before it), what their computer "
+      "last said of its screen, the way",
+      said == [(112, "No picture after 12 s · nothing of it heard · 4 key "
+                "frames asked for · the screen: usable · " + WAY)], said)
+said = ticks(there, 121, 121, keys=6, pictured=True)
+check("their picture drawn before their computer told what it sends: its "
+      "line waits for that", said == [], said)
+said = ticks(there, 122, 130, keys=6, pictured=True, picture=PIC)
+check("…told: the first picture's line, once: how long after control began "
+      "(when it was drawn), its size, rate, codec and ceiling, the way",
+      said == [(122, "The first picture came within 21 s · 2560x1440, 30 a "
+                "second, H.264, up to 1500 kbit/s · " + WAY)], said)
+said = []
+for t in range(131, 161):           # the ceiling moves every two seconds
+    top = 2300 if t < 126 else 4300 if t < 140 else 2300 if t < 142 else 3500
+    said += [(t, line) for line in there.tick(float(t), numbers(
+        keys=6, pictured=True, picture=dict(PIC, top=top)))]
+check("the screen's ceiling, moving every two seconds: a line ten seconds "
+      "after the first picture's at the earliest, then ten apart at the "
+      "least, each from the ceiling last said",
+      said == [(132, "The screen's ceiling moved from 1500 to 4300 kbit/s"),
+               (142, "The screen's ceiling moved from 4300 to 3500 kbit/s")],
+      said)
+said = ticks(there, 161, 166, path=None, keys=6, pictured=True,
+             picture=dict(PIC, top=3500))
+said += ticks(there, 167, 175, keys=6, pictured=True,
+              picture=dict(PIC, top=3500))
+check("the way lost, back six seconds later: said as lost at once, back "
+      "ten seconds after that",
+      said == [(161, "The way changed: nothing heard from the other side "
+                "lately"), (171, "The way changed: " + WAY)], said)
+lines = there.end(200.0, numbers(
+    keys=6, pictured=True, picture=dict(PIC, top=3500), pictures=900,
+    pieces=20000, again=240, heard=19990, back=230, whole=900))
+check("its end: one line, how long, the pictures that came, the share of "
+      "their pieces asked again, key frames asked for, their kbit/s on "
+      "average, the way most of it went and how long nothing was heard",
+      lines == ["The session lasted 1:40 · 900 pictures came · 1.2% of pieces "
+                "asked again · 4 key frames asked for · 900 kbit/s on average "
+                "· " + WAY + " · nothing heard for 6 s"], lines)
+details = there.details(200.0, numbers(
+    keys=6, pictured=True, picture=PIC, pictures=900, pieces=20000,
+    again=240, heard=19990, back=230, whole=900))
+check("Copy details: the version, when it began, each of its lines with "
+      "its time, the connection now, their screen, its counts",
+      details.startswith(f"Ferritext {M.APP_VERSION}: a session controlling "
+                         "a computer from afar\nIt began ") and
+      all(line in details for _t, line in there.lines) and
+      len(there.lines) == 7 and
+      "Now: " + WAY + " · 2560x1440, 30 a second · 900 kbit/s · 1.2% of "
+      "pieces asked again" in details and "\nthe screen: usable\n" in details
+      and "Since it began: 900 pictures came; 19990 pieces heard, 240 asked "
+      "again, 230 came back, 0 rebuilt; 4 key frames asked for; 900 pictures "
+      "whole, 0 lost" in details and "not asked for again" not in details,
+      details)
+old = M.SessionAccount("there", 0.0, numbers(path=None, screen=None,
+                                             repairs=False))
+said = ticks(old, 1, 12, path=None, screen=None, repairs=False, lost=3)
+said += ticks(old, 13, 13, path=None, screen=None, repairs=False, lost=3,
+              pictured=True)
+said += ticks(old, 14, 18, path=None, screen=None, repairs=False, lost=3,
+              pictured=True)
+check("a computer before 22.0 (no piece counted, nothing told of its "
+      "picture): its pictures said, and the first picture's line without "
+      "what it is, five seconds on",
+      said == [(12, "No picture after 12 s · 0 pictures whole, 3 lost · 0 "
+                "key frames asked for · no word from their computer yet · "
+                "nothing heard from the other side lately"),
+               (18, "The first picture came within 13 s · nothing heard from "
+                "the other side lately")], said)
+check("…and Copy details says lost pieces are not asked for again",
+      "not asked for again in this call" in old.details(
+          20.0, numbers(path=None, screen=None, repairs=False)))
+lines = old.end(30.0, numbers(path=None, screen=None, repairs=False,
+                              lost=3))
+check("…and its last line gives no share of pieces it never counted",
+      lines == ["The session lasted 0:30 · 0 pictures came · 0 key frames "
+                "asked for · nothing heard for 30 s"], lines)
+counted = M.SessionAccount("there", 0.0, numbers(heard=100, again=5))
+said = ticks(counted, 12, 12, heard=3220, again=50, keys=2,
+             screen="secure")
+check("pieces heard, none whole yet: how many in the session, how many "
+      "asked again", said == [(12, "No picture after 12 s · 3120 pieces "
+                               "heard, 45 asked again · 2 key frames asked "
+                               "for · the screen: a Windows security screen, "
+                               "which cannot be seen from afar · " + WAY)],
+      said)
+computer = M.SessionAccount("here", 0.0, numbers(
+    bytes=5000, pictured=True, picture=PIC, pictures=10, screen=None))
+said = ticks(computer, 0, 11, bytes=900000, pictured=True, picture=PIC,
+             pictures=360, screen=None)
+said += ticks(computer, 12, 30, bytes=900000, pictured=True, loss=0.012,
+              picture=dict(PIC, top=4300), pictures=360, screen=None)
+check("the computer: its screen going out as control began, said at once; "
+      "its ceiling's move with what they lost at the last check",
+      said == [(0, "The first picture went out at once · 2560x1440, 30 a "
+                "second, H.264, up to 1500 kbit/s · " + WAY),
+               (12, "The screen's ceiling moved from 1500 to 4300 kbit/s · "
+                "1.2% lost at the last check")], said)
+lines = computer.end(65.0, numbers(
+    bytes=3_000_000, pictured=True, pictures=None, pieces=3000, again=24,
+    extra=15, keys=2))
+check("…its end, its screen's sender gone by then: the pictures it sent as "
+      "last read, the share of pieces sent again and as parity, key frames "
+      "asked of it, kbit/s on average from the bytes it sent",
+      lines == ["The session lasted 1:05 · 350 pictures sent · 0.8% of pieces "
+                "sent again · 0.5% sent as parity · 2 key frames asked for · "
+                "369 kbit/s on average · " + WAY], lines)
+quiet = M.SessionAccount("here", 0.0, numbers(screen=None))
+said = ticks(quiet, 0, 40, screen=None)
+check("…and no 'no picture' line on the computer's side",
+      said == [] and quiet.end(40.0, numbers(screen=None))[0].startswith(
+          "The session lasted 0:40 · 0 pictures sent"), said)
+good = dict(PIC)
+bad = [dict(PIC, c="vp8"), dict(PIC, w=0), dict(PIC, f=True),
+       dict(PIC, kbps="900"), {k: v for k, v in PIC.items() if k != "top"},
+       ["h264", 2560], None]
+check("what their computer says it sends (\"pic\"), checked as read: a "
+      "codec known, each number whole and in bounds, or nothing",
+      M.sanitize_picture_word(good) == PIC and
+      all(M.sanitize_picture_word(b) is None for b in bad) and
+      M.sanitize_remote_state({"pic": good})["pic"] == PIC and
+      M.sanitize_remote_state({"pic": bad[0]})["pic"] is None,
+      [M.sanitize_picture_word(b) for b in bad])
+check("Keys › Connection's words: the way and round trip, their picture as "
+      "sent, kbit/s, the share asked again in the session; the way alone "
+      "before more is known",
+      M.remote_connection_words(numbers(picture=PIC, pieces=4000, again=12))
+      == WAY + " · 2560x1440, 30 a second · 900 kbit/s · 0.3% of pieces "
+      "asked again" and M.remote_connection_words(numbers()) == WAY and
+      M.remote_connection_words(numbers(path=None, rtt=None)) ==
+      "nothing heard from the other side lately")
+words = M.RemoteAccessSheet._session_words({
+    "who": "x", "kind": "away", "start": time.time() - 300,
+    "end": time.time(), "summary": lines[0]})
+check("a kept session: when, how long, how let in, and its last line",
+      words.endswith(" · 5 min · by the access list\n" + lines[0]) and
+      M.RemoteAccessSheet._session_words({"kind": "asked"}).endswith(
+          "allowed here"), words)
+
+
 # ---- two apps --------------------------------------------------------------------------
 class StandInRelay(threading.Thread):
     """The relay's call port: REG answered with the address seen; packets
@@ -838,8 +1377,10 @@ check("what alice does is done on bob's computer, in order",
           ("key", "shift", True)], bob_done())
 class ShareSeen:
     """Bob's shared screen, as CURSOR30 asks it: with its pointer in it or
-    not, where this capture can leave it out (`can`)."""
+    not, where this capture can leave it out (`can`). (22.0, O: no coder
+    or sender of its own to say what it sends.)"""
     can, drawn = True, []
+    coders, senders = {}, {}
 
     def set_pointer(self, drawn):
         self.drawn.append(drawn)
@@ -942,6 +1483,130 @@ check("past its ten minutes, it gives up and says so",
 del alice._set_status
 M.REMOTE_RETRY_FOR = 600.0
 settle(lambda: bob.call is None or bob.call.ended, 4)
+settle(lambda: False, 1.6)
+
+print("\n22.0 (CURTAIN31): the curtain over bob's computer, with control")
+
+
+class StandInCurtain:
+    """RemoteCurtain as the app uses it, kept: its words; how often it was
+    put up, renewed and taken down; what it says of itself (`state`,
+    `why`, as RemoteCurtain.said and why)."""
+    made = []
+
+    def __init__(self, words, dlls=None, build=None):
+        self.words, self.ups, self.renewals, self.downs = words, 0, 0, 0
+        self.state, self.why = "up", ""
+        StandInCurtain.made.append(self)
+
+    def up(self):
+        self.ups += 1
+
+    def renew(self):
+        self.renewals += 1
+
+    def down(self):
+        self.downs += 1
+
+    def said(self):
+        return self.state
+
+
+def curtains():
+    return StandInCurtain.made
+
+
+real_curtain = (M.RemoteCurtain, M.remote_curtain_on, M.windows_lock,
+                M.lock_after_session_due)
+locked, told = [], []
+M.RemoteCurtain, M.remote_curtain_on = StandInCurtain, lambda: True
+M.windows_lock = lambda: locked.append(True)
+M.lock_after_session_due = lambda: True
+alice._set_status = lambda text, *_a, **_k: told.append(text)
+alice.connect_remote(B)
+check("bob's computer lets alice in: a curtain goes up over it, saying who "
+      "uses it and since when",
+      settle(lambda: alice.controlling() and bob.call is not None and
+             bob.call.lets and curtains(), 8) and curtains()[-1].ups == 1 and
+      curtains()[-1].words.startswith("In use from afar by alice since ") and
+      curtains()[-1].words[-3] == ":", [(c.words, c.ups) for c in curtains()])
+first = curtains()[-1] if curtains() else StandInCurtain("")
+check("…renewed each second while control goes on (not renewed, it goes "
+      "by itself)", settle(lambda: first.renewals >= 2, 4), first.renewals)
+check("…alice is told it is up",
+      settle(lambda: (alice.call.rc_state or {}).get("cu") == "up", 6) and
+      any("curtain hides bob's screen" in t for t in told), told[-3:])
+check("…and bob's computer's log of its sessions says so",
+      any("the curtain is up" in line for line in M.remote_log_lines()))
+first.state, first.why = "off", "desktop"       # Ctrl+Alt+Del there
+check("taken down there (Ctrl+Alt+Del, the lock screen): alice is told, and "
+      "bob's log says why",
+      settle(lambda: (alice.call.rc_state or {}).get("cu") == "off", 8) and
+      any("took its curtain down" in t for t in told) and
+      any("the curtain went down: Windows' own screen came in front" in line
+          for line in M.remote_log_lines()), told[-3:])
+alice.release_control()
+check("alice releases: the curtain is taken down at once",
+      settle(lambda: not bob.call.lets, 4) and first.downs == 1, first.downs)
+alice.toggle_control()
+check("control begins again: a new curtain up",
+      settle(lambda: bob.call.lets and len(curtains()) == 2, 4) and
+      curtains()[-1].ups == 1, len(curtains()))
+second = curtains()[-1]
+bob.set_remote_curtain(False)
+off_at_once = second.downs == 1 and len(curtains()) == 2
+bob.set_remote_curtain(True)
+M.save_pref("remote_curtain", False)        # (the setting, as it was)
+check("Settings' switch turned off, then on, through the session: down at "
+      "once, then up at once", off_at_once and len(curtains()) == 3 and
+      curtains()[-1].ups == 1, (off_at_once, len(curtains())))
+third = curtains()[-1]
+bob._call_overlay._remote_end()                  # Stop, on bob's computer
+check("Stop on bob's computer: the curtain goes with the session, and the "
+      "computer locks once (Lock when the session ends)",
+      settle(lambda: bob.call.ended, 4) and third.downs == 1 and
+      locked == [True], (third.downs, locked))
+settle(lambda: alice.call is None or alice.call.ended, 4)
+settle(lambda: False, 1.6)                       # the screens close
+alice.connect_remote(B)
+check("…connected again: a curtain up again",
+      settle(lambda: alice.controlling() and bob.call is not None and
+             bob.call.lets and len(curtains()) == 4, 8), len(curtains()))
+fourth = curtains()[-1]
+if bob.call is not None:
+    bob._on_call_engine(bob.call.id, "lost", None)      # the network went
+check("the call lost on bob's side: the curtain goes with it, and the "
+      "computer locks", fourth.downs == 1 and locked == [True, True] and
+      bob.call.ended, (fourth.downs, locked))
+alice.end_call()
+settle(lambda: alice.call is None or alice.call.ended, 4)
+downs = []
+M.FextApp.on_stop(types.SimpleNamespace(
+    guard_closed=lambda: None, _curtain_down=lambda: downs.append(True),
+    worker=None, store=None))
+check("…and the app closing takes it down too", downs == [True])
+M.RemoteCurtain, M.remote_curtain_on, M.windows_lock, \
+    M.lock_after_session_due = real_curtain
+del alice._set_status
+sheet = M.RemoteAccessSheet(bob)
+# restrict: the row and what is in it (walk() alone goes on past it, to
+# every row after it: Data saver, the checklist's; Devices run 69).
+rows = [w for w in sheet.walk(restrict=True) if isinstance(w, M.ListRow)
+        and w.title.text == "Curtain while used from afar"]
+switches = [w for w in rows[0].walk(restrict=True)
+            if isinstance(w, M.ToggleSwitch)] if rows else []
+check("Settings › Remote access › This computer: Curtain while used from "
+      "afar, a switch on Windows only, off unless turned on",
+      bool(rows) is M.IS_WINDOWS and (not rows or (
+          len(switches) == 1 and not switches[0].active)),
+      f"{len(rows)} such rows (Windows: {M.IS_WINDOWS}); the switches in "
+      f"it, on or off: {[s.active for s in switches]}")
+if switches:
+    switches[0].flip()
+    kept = M.load_prefs().get("remote_curtain")
+    switches[0].flip()
+    check("…its switch kept", kept is True and
+          M.load_prefs().get("remote_curtain") is False, kept)
 settle(lambda: False, 1.6)
 
 print("\nAn ordinary call: control asked, allowed here, ended by the screen")
@@ -1256,11 +1921,13 @@ check("Keys: Picture size and Frame rate, with Data saver",
 menus.clear()
 M.choose_remote_lines(alice, lambda: None)
 M.choose_remote_rate(alice, lambda: None)
-check("...each a menu: Auto and the four sizes, each with the most it takes "
-      "while things move; Auto and three rates",
+check("...each a menu: Auto and the five sizes (22.0: a screen's own, up to "
+      "4K), each with the most it takes while things move; Auto and three "
+      "rates",
       menus == [["Auto · up to 1440p", "480p · up to 2.3 Mbit/s",
                  "720p · up to 4.3 Mbit/s", "1080p · up to 8 Mbit/s",
-                 "1440p · up to 12.3 Mbit/s"],
+                 "1440p · up to 12.3 Mbit/s",
+                 "Their screen's own, up to 2160p · up to 19.2 Mbit/s"],
                 ["Auto · as their computer is set", "15 a second",
                  "30 a second", "60 a second"]], menus)
 sheet = M.RemoteAccessSheet(bob)
@@ -1438,6 +2105,132 @@ alice.end_call()
 settle(lambda: bob.call is None or bob.call.ended, 4)
 settle(lambda: False, 1.6)
 
+print("\n22.0 (O): a session says what happened to it, on both sides")
+
+
+class SentScreen:
+    """Bob's screen as its coder says it codes it (no capture here)."""
+    error, codec, plan = "", "h264", []
+
+    def sent(self):
+        return 2560, 1440, 30
+
+    def set_plan(self, *_a):
+        pass
+
+    def ask_key(self, *_a):
+        pass
+
+    def preview(self, _box):
+        return None
+
+    def close(self):
+        pass
+
+
+def logged(words):
+    return [line for line in M.remote_log_lines() if words in line]
+
+
+real_wait, M.REMOTE_NO_PICTURE = M.REMOTE_NO_PICTURE, 2.0   # (12 s in use)
+M.remote_log_clear()
+settle(lambda: alice.call is None or alice.call.ended, 3)
+alice.call = None
+alice.connect_remote(B)
+check("a session: an account on each side, from control's beginning",
+      settle(lambda: alice.call is not None and bob.call is not None and
+             "there" in alice.call.rc_accounts and
+             "here" in bob.call.rc_accounts, 8),
+      (alice.call and alice.call.rc_accounts,
+       bob.call and bob.call.rc_accounts))
+said = settle(lambda: logged("No picture after"), 6)
+settle(lambda: False, 1.2)                     # (a tick more: not again)
+check("no picture of bob's screen two seconds into control (twelve in "
+      "use): alice's log says so, once: nothing of it heard, his screen "
+      "usable, the way", said and len(logged("No picture after")) == 1 and
+      "nothing of it heard" in logged("No picture after")[0] and
+      "the screen: usable" in logged("No picture after")[0] and
+      "Through the relay" in logged("No picture after")[0],
+      M.remote_log_lines())
+video_b, engine_b = bob.call_video(create=False), bob.call.engine
+sender_b = types.SimpleNamespace(pictures=75, stop=lambda: None)
+video_b.coders["s"], video_b.senders["s"] = SentScreen(), sender_b
+with engine_b._vlock:
+    engine_b._vbytes["s"] += 250_000             # its screen goes out
+check("bob's screen goes out: his log says when, its size, rate, codec and "
+      "ceiling, and the way, once",
+      settle(lambda: logged("The first picture went out"), 4) and
+      len(logged("The first picture went out")) == 1 and
+      "2560x1440, 30 a second, H.264, up to " in
+      logged("The first picture went out")[0] and
+      "Through the relay" in logged("The first picture went out")[0],
+      M.remote_log_lines())
+check("…and his state word tells alice what his screen sends",
+      settle(lambda: ((alice.call.rc_state or {}).get("pic") or {}).get("w")
+             == 2560, 4) and alice.call.rc_state["pic"]["c"] == "h264" and
+      alice.call.rc_state["pic"]["top"] > 0, alice.call.rc_state)
+alice._call_frames[(B, "s")] = M.Texture.create(size=(64, 36))  # drawn
+check("his screen drawn on alice's side: her log says after how long, and "
+      "what it is as he said, once",
+      settle(lambda: logged("The first picture came"), 4) and
+      len(logged("The first picture came")) == 1 and
+      "2560x1440, 30 a second, H.264, up to " in
+      logged("The first picture came")[0], M.remote_log_lines())
+keys_sheet = M.RemoteKeysSheet(alice)
+keys_sheet.open()
+row = keys_sheet.connection
+check("Keys › Connection: the way and its round trip, his screen as it is "
+      "sent, kbit/s", row.hint is not None and
+      row.hint.text.startswith("Through the relay") and
+      "2560x1440, 30 a second" in row.hint.text and
+      "kbit/s" in row.hint.text, row.hint and row.hint.text)
+engine_a = alice.call.engine
+counts = engine_a.video.pieces(engine_a.video_who)
+counts.known, counts.asked = counts.known + 4000, counts.asked + 12
+check("…said again each second while Keys is open: pieces asked again "
+      "show as they come", settle(lambda: "0.3% of pieces asked again" in
+                                   row.hint.text, 4), row.hint.text)
+engine_a.video.pictures += 40
+real_clipboard, M.Clipboard = M.Clipboard, FakeClipboard
+FakeClipboard.held, FakeClipboard.put = "", []
+copy = next(w for w in row.walk(restrict=True) if isinstance(w, M.Btn))
+copy.dispatch("on_release")
+copied = FakeClipboard.held
+M.Clipboard = real_clipboard
+private = ["alice", "bob", A, B, "Home PC", here, "127.0.0.1",
+           alice.keys.public_key_hex, bob.keys.public_key_hex,
+           alice.call.pub, alice.call.their_key, alice.call.id,
+           alice.call.tag] + M.local_ipv4s()
+check("Copy details: the session's lines and counts on the clipboard",
+      copied.startswith(f"Ferritext {M.APP_VERSION}: a session control") and
+      all(words in copied for words in (
+          "No picture after ", "The first picture came", "Now: Through "
+          "the relay", "0.3% of pieces asked again", "the screen: usable",
+          "Since it began: 40 pictures came; 4000 pieces heard, 12 asked "
+          "again")), copied)
+check("…and no name, address, key or network address in them",
+      not [p for p in private if p and p in copied],
+      [p for p in private if p and p in copied])
+keys_sheet.dismiss()
+alice.release_control()
+check("alice releases: each side's log says how the session went, once: "
+      "bob's the pictures he sent, alice's those that came",
+      settle(lambda: not bob.call.lets and logged("75 pictures sent") and
+             logged("40 pictures came"), 4) and
+      len(logged("The session lasted")) == 2 and
+      "0.3% of pieces asked again" in logged("40 pictures came")[0] and
+      "kbit/s on average" in logged("75 pictures sent")[0],
+      M.remote_log_lines())
+kept = M.remote_sessions()[0]
+check("…bob's line kept with the session in his list, and shown there",
+      logged("75 pictures sent")[0].endswith(kept.get("summary") or "-") and
+      any(kept["summary"] in (getattr(w, "text", None) or "")
+          for w in M.RemoteAccessSheet(bob).walk()), kept)
+M.REMOTE_NO_PICTURE = real_wait
+alice.end_call()
+settle(lambda: bob.call is None or bob.call.ended, 4)
+settle(lambda: False, 1.6)
+
 print("\n19.0.1: another computer named, the app lock, the checklist")
 fake = "1" * 16
 M.remote_computer_seen(A, B, fake, "Office PC", now=time.time() + 5)
@@ -1537,12 +2330,13 @@ check("…and again on its last day",
       alice.remote_reminders(time.time() + 2.5 * 86400) == 1 and
       alice.remote_reminders(time.time() + 2.6 * 86400) == 0)
 state = M.sanitize_remote_state({"op": "state", "s": "evil", "n": "x" * 99,
-                                 "dev": "zz", "u": True, "si": "yes"})
+                                 "dev": "zz", "u": True, "si": "yes",
+                                 "cu": "torn", "pic": {"w": 1, "c": "vp9"}})
 check("a computer's state, every field checked (one that does not say "
       "how many keys it knows knows 19.0's)",
       state == {"s": "ok", "n": "x" * 40, "dev": None, "u": None,
                 "si": None, "k": M.REMOTE_KEYS_19, "sv": False,
-                "pt": False, "hp": None} and
+                "pt": False, "cu": None, "hp": None, "pic": None} and
       M.sanitize_remote_state({"k": 81})["k"] == 81 and
       M.sanitize_remote_state({"k": 5})["k"] == M.REMOTE_KEYS_19, state)
 check("a list of programs, every field checked, 30 at the most",
@@ -2114,6 +2908,242 @@ elif sys.platform == "win32":
           local.text.endswith("ok"), local.text)
     Window.remove_widget(surface)
     Window.remove_widget(local)
+
+    print("\n22.0 (CURTAIN31): the curtain over this Windows; the screen "
+          "read beneath it (gdigrab)")
+    NOTE = "  ! "       # lines tools/devices/run_suites.py copies to the log
+    MAIN_PY = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "main.py")
+    # Another Ferritext process's curtain, up until it is ended (or for a
+    # minute at most, whatever happens here): it writes "up" and its
+    # window's number to the file it is given.
+    CURTAIN_PROCESS = (
+        "import importlib.util, sys, time\n"
+        "spec = importlib.util.spec_from_file_location('fext_curtain', "
+        "sys.argv[1])\n"
+        "M = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(M)\n"
+        "cover = M.RemoteCurtain('In use from afar by a check')\n"
+        "cover.up()\n"
+        "end = time.monotonic() + 60\n"
+        "while cover.said() is None and time.monotonic() < end:\n"
+        "    time.sleep(0.1)\n"
+        "open(sys.argv[2], 'w').write(f'{cover.said()} {cover.hwnd or 0}')\n"
+        "while time.monotonic() < end:\n"
+        "    cover.renew()\n"
+        "    time.sleep(1)\n")
+    # Each step waits a bounded time and says what it saw: nothing here
+    # can hang the job, and the curtain is taken down whatever happens.
+    from ctypes import wintypes
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    H = ctypes.c_void_p
+    u32.IsWindow.argtypes = u32.IsWindowVisible.argtypes = [H]
+    u32.GetWindowRect.argtypes = [H, ctypes.POINTER(wintypes.RECT)]
+    u32.GetClientRect.argtypes = [H, ctypes.POINTER(wintypes.RECT)]
+    u32.ClientToScreen.argtypes = [H, ctypes.POINTER(wintypes.POINT)]
+    u32.GetWindowDisplayAffinity.argtypes = [H,
+                                             ctypes.POINTER(wintypes.DWORD)]
+    u32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    u32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    u32.GetSystemMetrics.restype = ctypes.c_int
+    u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    u32.GetAsyncKeyState.restype = ctypes.c_short
+    u32.WindowFromPoint.argtypes = [wintypes.POINT]
+    u32.WindowFromPoint.restype = H
+    u32.GetClassNameW.argtypes = [H, ctypes.c_wchar_p, ctypes.c_int]
+    u32.GetClassNameW.restype = ctypes.c_int
+    u32.GetWindowThreadProcessId.argtypes = [H,
+                                             ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    for name in ("IsWindow", "IsWindowVisible", "GetWindowRect",
+                 "GetClientRect", "ClientToScreen", "GetWindowDisplayAffinity",
+                 "GetCursorPos"):
+        getattr(u32, name).restype = wintypes.BOOL
+    desk = tuple(u32.GetSystemMetrics(n) for n in (76, 77, 78, 79))
+
+    def grabbed():
+        """The whole desktop as gdigrab reads it (the screen's own reader
+        on Windows): (blue, green, red) on a 16x12 grid; None if no picture
+        came."""
+        av = M._pyav()
+        if av is None:
+            return None
+        try:
+            box = av.open("desktop", format="gdigrab",
+                          options={"framerate": "5", "draw_mouse": "0"})
+        except Exception as exc:                  # said, not raised
+            print(f"{NOTE}gdigrab did not open: {exc}", flush=True)
+            return None
+        try:
+            frame = next(box.decode(video=0)).reformat(format="bgra")
+        except Exception as exc:                  # said, not raised
+            print(f"{NOTE}gdigrab gave no picture: {exc}", flush=True)
+            return None
+        finally:
+            box.close()
+        plane = frame.planes[0]
+        data, line = bytes(plane), plane.line_size
+        spots = [(frame.height * j // 13) * line + (frame.width * i // 17) * 4
+                 for j in range(1, 13) for i in range(1, 17)]
+        return [tuple(data[spot:spot + 3]) for spot in spots]
+
+    def alike(one, two) -> float:
+        return sum(a == b for a, b in zip(one, two)) / max(1, len(one))
+
+    def common(seen) -> str:
+        """A picture's most common colours, for a check's detail."""
+        from collections import Counter
+        return str(Counter(seen).most_common(3)) if seen else "no picture"
+
+    def under(x: int, y: int) -> str:
+        """The window at a point of the screen, for the log."""
+        found = u32.WindowFromPoint(wintypes.POINT(x, y))
+        kind, pid = ctypes.create_unicode_buffer(64), wintypes.DWORD()
+        u32.GetClassNameW(H(found), kind, 64)
+        u32.GetWindowThreadProcessId(H(found), ctypes.byref(pid))
+        return (f"window {found} of class {kind.value!r}, process "
+                f"{pid.value} (this one: {os.getpid()})")
+
+    hwnd = Window.get_window_info().window
+    corner, inside = wintypes.POINT(), wintypes.RECT()
+    u32.ClientToScreen(H(hwnd), ctypes.byref(corner))
+    u32.GetClientRect(H(hwnd), ctypes.byref(inside))
+    middle = (corner.x + inside.right // 2, corner.y + inside.bottom // 2)
+    at = (round((middle[0] - desk[0]) * 65535 / max(1, desk[2] - 1)),
+          round((middle[1] - desk[1]) * 65535 / max(1, desk[3] - 1)))
+    colour, Window.clearcolor = Window.clearcolor, (1, 0, 1, 1)   # magenta:
+    settle(10)                                           # not the curtain's
+    clicks = []
+
+    def clicked(_w, _x, _y, button, _m):
+        clicks.append(button)
+    Window.bind(on_mouse_down=clicked)
+    real = M.WindowsInjector()
+
+    def click() -> bool:
+        clicks.clear()
+        real.button(1, True, *at)
+        real.button(1, False, *at)
+        return wait_until(lambda: bool(clicks), 3, tick=tick)
+    without = click()
+    settle(4)
+    before = grabbed()
+    if M.windows_build() < M.CURTAIN_BUILD:
+        print(f"  (Windows build {M.windows_build()}: before 10 2004, no "
+              "curtain goes up here)")
+    else:
+        real.key("shift", True)               # held there as it rises
+        held = bool(wait_until(lambda: u32.GetAsyncKeyState(0xA0) & 0x8000,
+                               2))
+        cover = M.RemoteCurtain("In use from afar by a check since 00:00")
+        cover.up()
+        try:
+            rose = wait_until(lambda: cover.said() is not None, 10)
+            check("the curtain goes up here", rose and cover.said() == "up",
+                  f"it said {cover.said()!r} ({cover.why or 'no reason'}); "
+                  f"Windows build {M.windows_build()}")
+            let_go = bool(wait_until(
+                lambda: not u32.GetAsyncKeyState(0xA0) & 0x8000, 3))
+            check("…a Shift held there as it rose is let go (its hook "
+                  "would drop the letting go)", held and let_go,
+                  f"Shift read as held before it rose: {held}; let go "
+                  f"after: {let_go}")
+            if cover.said() == "up":
+                box, kept = wintypes.RECT(), wintypes.DWORD()
+                u32.GetWindowRect(H(cover.hwnd), ctypes.byref(box))
+                u32.GetWindowDisplayAffinity(H(cover.hwnd),
+                                             ctypes.byref(kept))
+                shown = bool(u32.IsWindowVisible(H(cover.hwnd)))
+                where = (box.left, box.top, box.right - box.left,
+                         box.bottom - box.top)
+                check("…shown over every screen, and kept out of copies of "
+                      "the screen (WDA_EXCLUDEFROMCAPTURE)",
+                      shown and where == desk and kept.value == 0x11,
+                      f"shown {shown}; at {where}, the screens at {desk}; "
+                      f"its affinity {kept.value:#x}")
+                time.sleep(0.5)                     # drawn and composed
+                during = grabbed()
+                same = alike(before or [], during or [])
+                check("gdigrab reads the screen beneath it: the same picture "
+                      "as without it, not the curtain",
+                      before and during and same >= 0.9 and
+                      len(set(before)) > 1,
+                      f"{same:.0%} of {len(before or [])} points alike; "
+                      f"before it, most of all {common(before)}; with it "
+                      f"{common(during)}")
+                real.move(16384, 16384)
+                time.sleep(0.3)
+                point = wintypes.POINT()
+                u32.GetCursorPos(ctypes.byref(point))
+                check("…the session's pointer moves under it (its input is "
+                      "flagged as put in, which the hooks let through)",
+                      abs(point.x - (desk[0] + desk[2] // 4)) <= 3 and
+                      abs(point.y - (desk[1] + desk[3] // 4)) <= 3,
+                      f"the pointer at {(point.x, point.y)}, sent to a "
+                      f"quarter of the screens at {desk}")
+                if without:
+                    through = click()
+                    if not through:
+                        print(f"{NOTE}the click under the curtain went to "
+                              f"{under(*middle)}", flush=True)
+                    check("…and its click goes through it to the window "
+                          "beneath", through, f"clicks heard: {clicks}")
+                else:
+                    print(f"{NOTE}a click did not reach this window even "
+                          "without the curtain: its going through is not "
+                          f"checked here (at the point: {under(*middle)})",
+                          flush=True)
+            began = time.monotonic()
+            cover.down()
+            cover.join(3)
+            took = time.monotonic() - began
+            gone_now = not u32.IsWindow(H(cover.hwnd or 0))
+            check("down at once: its window gone",
+                  gone_now and cover.said() in ("off", "no") and took < 2,
+                  f"its window gone: {gone_now}; it said {cover.said()!r} "
+                  f"({cover.why}); {took:.2f} s")
+        finally:
+            cover.down()
+            real.key("shift", False)
+        told = Path(tempfile.mkdtemp(prefix="fext-curtain-")) / "up.txt"
+        heard = told.with_name("process.log")
+        # main.py imported as desktop/test_winservice.py imports it: no
+        # window, and Kivy's sizes given. Without them Kivy asks a window
+        # for the screen's density, finds none and ends the process
+        # (Devices run 69).
+        alone = dict(os.environ, KIVY_WINDOW="none", KIVY_DPI="160",
+                     KIVY_METRICS_DENSITY="1", KIVY_METRICS_FONTSCALE="1")
+        with open(heard, "w", encoding="utf-8") as out:
+            other = subprocess.Popen(
+                [sys.executable, "-c", CURTAIN_PROCESS, MAIN_PY, str(told)],
+                env=alone, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            wait_until(lambda: other.poll() is not None or (
+                told.exists() and len(told.read_text().split()) == 2), 90)
+            written = told.read_text().split() if told.exists() else []
+            state, number = written if len(written) == 2 else ("", "0")
+            window = H(int(number))
+            there = state == "up" and bool(u32.IsWindow(window))
+            ended = other.poll()
+            other.kill()
+            try:
+                other.wait(15)
+            except subprocess.TimeoutExpired:      # the check below says so
+                pass
+            freed = there and wait_until(lambda: not u32.IsWindow(window), 5)
+            check("a process with its curtain up, ended: the curtain gone "
+                  "with it (a crash frees the computer)", freed,
+                  f"it said {(state or 'nothing')!r}, window {number}, up "
+                  f"there: {there}" + ("" if ended is None else
+                                       f"; it had ended by itself, {ended}"))
+            if not freed:
+                lines = heard.read_text("utf-8", "replace").splitlines()
+                print(f"{NOTE}that process's last lines:\n" + "\n".join(
+                    NOTE + line[:240] for line in lines[-15:]), flush=True)
+        finally:
+            if other.poll() is None:
+                other.kill()
+    Window.unbind(on_mouse_down=clicked)
+    Window.clearcolor = colour
 else:
     print("\n(no X11 with XTEST, and not Windows: the real injector is not "
           "tried here)")
