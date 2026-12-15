@@ -173,7 +173,8 @@ jobs:
           # crash and a restart played, the session regained).
           xvfb-run -a -s "-screen 0 1280x800x24" python3.13 desktop/e2e_remote.py main.py
           # 22.0: remote sessions over poor links (desktop/netsim.py): 3 %
-          # lost, a slow upload, the asks dropped; judged on counts.
+          # lost, a slow upload, the asks dropped; judged on counts. 22.1:
+          # and one whose relay states a lower limit, which is then said.
           xvfb-run -a -s "-screen 0 1280x800x24" python3.13 desktop/e2e_link.py main.py
 
   build-windows:

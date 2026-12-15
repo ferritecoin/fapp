@@ -904,7 +904,7 @@ class StubApi:
         self.mail, self.keys, self.udp = mail, keys, udp
         self._features = {"blobs": True, "calls": True, "call_udp": udp[1]}
 
-    def features(self):
+    def features(self, fresh=False):   # 22.1: asked again as a call begins
         return self._features
 
     def send_message(self, recipient, envelope, client_msg_id):
@@ -1473,9 +1473,9 @@ gate = threading.Event()
 really_relay, really_new = bob._call_relay, bob._new_engine
 
 
-def held_relay():
+def held_relay(fresh=False):
     gate.wait(5)
-    return really_relay()
+    return really_relay(fresh)
 
 
 def made_off(call, role, relay, ticket):

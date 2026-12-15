@@ -22,13 +22,13 @@ same key (see [Release signing](#release-signing)).
 
 Every push to the default branch is tested and built, and each new version is
 published to a GitHub Release, whose files never change afterwards. Open the
-**Releases** page (or the **`v22.0.0`** tag) and take:
+**Releases** page (or the **`v22.1.0`** tag) and take:
 
 | Asset | For |
 | --- | --- |
-| `Ferritext-22.0.0.apk` | Android 5.0+ — sideload it via *Install unknown apps*, or `adb install -r`. Calls need Android 6 or later |
-| `Ferritext-22.0.0-windows.exe` | Windows 10 and 11 (64-bit) — the same app in one file, with nothing to install. Windows may say that it does not know the publisher: choose *More info*, then *Run anyway*. |
-| `Ferritext-22.0.0-desktop.py` | Windows / macOS / Linux — one file with its fonts and icons inside. Run it with Python 3.11+ after `pip install kivy requests websocket-client cryptography qrcode pillow`. |
+| `Ferritext-22.1.0.apk` | Android 5.0+ — sideload it via *Install unknown apps*, or `adb install -r`. Calls need Android 6 or later |
+| `Ferritext-22.1.0-windows.exe` | Windows 10 and 11 (64-bit) — the same app in one file, with nothing to install. Windows may say that it does not know the publisher: choose *More info*, then *Run anyway*. |
+| `Ferritext-22.1.0-desktop.py` | Windows / macOS / Linux — one file with its fonts and icons inside. Run it with Python 3.11+ after `pip install kivy requests websocket-client cryptography qrcode pillow`. |
 
 Each Actions run keeps them for a week too: the APK and the desktop file as
 the **`ferritext-release`** artifact, the executable as
@@ -57,12 +57,49 @@ QR code of the page's address, and the steps to install the app and keep
 it running.
 
 ```bash
-python3 tools/download_page.py Ferritext-22.0.0.apk site/ \
+python3 tools/download_page.py Ferritext-22.1.0.apk site/ \
     --url https://your.host/ferritext/        # then serve site/ there
 ```
 
 Relay 12.2.1 and later can serve the page too, at `/download/` on the
 relay's own address: whoever can reach the relay can reach it.
+
+## What's in 22.1.0
+
+A session says when a relay's limit holds its picture back, and reads
+that limit as each call begins. It comes with relay 13.8.0, works with
+22.0.0 and 21.x either way, and on relay 13.7.0 as before.
+
+**Remote access**
+
+- **What holds the picture back is said.** A relay takes so much from
+  each sender in a call (1,000 packets and 8,000 kbit/s a second unless
+  its operator set otherwise), and a shared screen is planned within
+  that, as before. When the picture fills what the limit leaves, as a
+  film played full screen at 1440p does, the side controlling is told,
+  once a session: *The picture is held at 6240 kbit/s by the relay's
+  limit (8000 kbit/s and 1000 packets a second for each sender)*. The
+  same where UDP cannot get through and the call goes over the message
+  link: *The picture is held at 500 kbit/s: this call goes over the
+  message link*. It is in the session's lines, under *Keys ›
+  Connection* and in *Copy details*. Nothing is dropped for it, and the
+  session goes on as it did.
+- **A limit changed on the relay holds from the next call.** The app
+  read a relay's limits once each time it was started; it now reads
+  them as each call begins (relay 13.8 lets its operator change them
+  while it runs). Measured through relay 13.8, its limit lowered to
+  2,000 kbit/s while both computers were running: 22.1.0 holds the
+  picture at 1,840, says so, and keeps 30 pictures a second with
+  nothing refused; 22.0.0, still planning by the 8,000 it read at its
+  start, sends past the limit, loses 2,048 packets to it and stands
+  still for 3.9 seconds before its own answer to loss brings it under.
+  Neither loses the session.
+
+**Measured through the relay itself.** 22.0.0's figures came through a
+stand-in that kept the relay's limits. Through relay 13.7.0 as deployed,
+a moving 1440p desktop with 1 % of packets lost, 25 seconds each:
+21.2.2 shows 15.6 pictures a second and asks for 39 whole pictures
+again; 22.0.0 shows 29.2 and 22.1.0 29.9, and neither asks for one.
 
 ## What's in 22.0.0
 
@@ -1327,6 +1364,16 @@ another admin's change reaches it when the owner's app sends it on, at
 once. It does not take another admin's photo, timer or deletions. Links
 for anyone, notes and Add someone need 18.0 on both sides (Add someone
 says so); a note shows to an older app as a reply to the call.
+
+**With relay 13.7 and 13.8.** 13.7 changes nothing an app sees (its
+operator's export, import and stop). 13.8 lets its operator change
+what one sender may send in a call while the relay runs, and counts a
+sender over it without a word to the phone: every app talks to it as to
+13.6. 22.1 reads those limits as each call begins and says when they
+hold a shared screen back. An app before 22.1 reads them once each
+time it is started, so a limit lowered since can cost it packets in a
+call's first seconds, until its own answer to loss brings it under (see
+What's in 22.1.0). No call is dropped for it.
 
 **With 14.0 and earlier.** Earlier releases read every 15.0 message: the
 post-quantum key in its signed block is ignored. 15.0 seals a message

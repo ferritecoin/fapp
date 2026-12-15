@@ -26,7 +26,10 @@ process). And (22.0, O) what a session says of itself: its account's lines
 with its numbers driven by hand (once each, the ceiling's and the way's
 ten seconds apart, no picture yet, its end), and in the two apps each
 side's log, the line kept with the session, Keys › Connection said again
-each second, and Copy details without a name, address or key.
+each second, and Copy details without a name, address or key. And (22.1,
+BW35) the way's limit holding a session's picture back: one line a
+session for each way, Keys › Connection while it holds, Copy details; a
+22.0 computer's word without it, and any other word for it dropped.
 """
 import ctypes
 import ctypes.util
@@ -979,7 +982,7 @@ def numbers(**kw):
     out = dict(path="relay", rtt=142.0, pictured=False, picture=None,
                pictures=0, pieces=0, again=0, extra=0, keys=0, bytes=0,
                loss=0.0, heard=0, back=0, whole=0, lost=0, repairs=True,
-               screen="ok")
+               screen="ok", relay_kbps=0, relay_pps=0)
     out.update(kw)
     return out
 
@@ -1141,6 +1144,82 @@ check("a kept session: when, how long, how let in, and its last line",
       M.RemoteAccessSheet._session_words({"kind": "asked"}).endswith(
           "allowed here"), words)
 
+print("\n22.1 (BW35): the way's limit holding the picture back, said quietly")
+LIMITS = dict(relay_kbps=2000, relay_pps=1000)       # as relay 13.2 states
+BY_RELAY = dict(PIC, top=1840, kbps=1790, by="relay")
+BY_LINK = dict(PIC, top=500, kbps=480, by="ws")
+RELAY_LINE = ("The picture is held at 1840 kbit/s by the relay's limit (2000 "
+              "kbit/s and 1000 packets a second for each sender)")
+LINK_LINE = ("The picture is held at 500 kbit/s: this call goes over the "
+             "message link")
+
+
+def held_said(said):
+    return [(t, line) for t, line in said if line.startswith(
+        "The picture is held")]
+
+
+held = M.SessionAccount("there", 0.0, numbers(**LIMITS))
+first = ticks(held, 0, 5, pictured=True, picture=dict(PIC, top=1000),
+              **LIMITS)
+said = ticks(held, 6, 30, pictured=True, picture=BY_RELAY, **LIMITS)
+said += ticks(held, 31, 35, pictured=True, picture=dict(PIC, top=1840),
+              **LIMITS)
+said += ticks(held, 36, 50, pictured=True, picture=BY_RELAY, **LIMITS)
+said += ticks(held, 51, 60, path="ws", pictured=True, picture=BY_LINK,
+              **LIMITS)
+said += ticks(held, 61, 70, path="ws", pictured=True, picture=BY_LINK,
+              **LIMITS)
+check("their computer says the relay's limit holds its picture back: one "
+      "line, the ceiling and the relay's limits for each sender (the "
+      "ceiling's own line does not say it again); not again while it holds, "
+      "nor when it holds again later; once more when the message link "
+      "holds it", len(first) == 1 and said == [
+          (6, RELAY_LINE), (51, "The way changed: Over the message link · "
+                                "142 ms"), (51, LINK_LINE)], said)
+computer = M.SessionAccount("here", 0.0, numbers(bytes=5000, pictured=True,
+                                                 picture=PIC))
+said = ticks(computer, 0, 20, bytes=900000, pictured=True, pictures=360,
+             picture=dict(PIC, top=640, by="relay"), relay_pps=150)
+check("…the computer says it of its own screen too; a relay that states no "
+      "kbit/s (before 13.2) is named without limits",
+      held_said(said) == [(0, "The picture is held at 640 kbit/s by the "
+                              "relay's limit")], held_said(said))
+details = held.details(71.0, numbers(path="ws", pictured=True,
+                                     picture=BY_LINK, **LIMITS))
+check("…Copy details holds each line with its time, and says what holds it "
+      "now", RELAY_LINE in details and LINK_LINE in details and
+      "Now: Over the message link · 142 ms · 2560x1440, 30 a second · 480 "
+      "kbit/s · held at 500 kbit/s over the message link" in details,
+      details)
+check("Keys › Connection: while their picture is held back, the ceiling and "
+      "by what, after its kbit/s; nothing of it otherwise",
+      M.remote_connection_words(numbers(picture=BY_RELAY, pieces=4000,
+                                        again=12)) ==
+      WAY + " · 2560x1440, 30 a second · 1790 kbit/s · held at 1840 kbit/s "
+      "by the relay's limit · 0.3% of pieces asked again" and
+      M.remote_connection_words(numbers(path="ws", picture=BY_LINK)) ==
+      "Over the message link · 142 ms · 2560x1440, 30 a second · 480 kbit/s "
+      "· held at 500 kbit/s over the message link" and
+      M.remote_connection_words(numbers(picture=PIC)) ==
+      WAY + " · 2560x1440, 30 a second · 900 kbit/s")
+old_word = M.sanitize_remote_state({"pic": PIC})["pic"]
+plain = M.SessionAccount("there", 0.0, numbers(**LIMITS))
+said = ticks(plain, 0, 30, pictured=True, picture=old_word, **LIMITS)
+check("a computer before 22.1 (its \"pic\" without \"by\"): its word as "
+      "valid as before, and nothing said of a limit",
+      old_word == PIC and held_said(said) == [] and
+      "held at" not in M.remote_connection_words(numbers(picture=old_word)),
+      (old_word, said))
+odd_words = [M.sanitize_picture_word(dict(PIC, by=by)) for by in (
+    "direct", "RELAY", "", None, 1, True, ["relay"], {"relay": 1})]
+check("\"by\" taken only as \"relay\" or \"ws\": any other is dropped, and "
+      "the picture's word kept",
+      odd_words == [PIC] * 8 and
+      M.sanitize_picture_word(BY_RELAY) == BY_RELAY and
+      M.sanitize_remote_state({"pic": BY_LINK})["pic"] == BY_LINK,
+      odd_words)
+
 
 # ---- two apps --------------------------------------------------------------------------
 class StandInRelay(threading.Thread):
@@ -1199,7 +1278,7 @@ class StubApi:
     def __init__(self, mail, keys, udp):
         self.mail, self.keys, self.udp = mail, keys, udp
 
-    def features(self):
+    def features(self, fresh=False):    # 22.1: asked again as a call begins
         return {"blobs": True, "calls": True, "call_udp": self.udp[1]}
 
     def send_message(self, recipient, envelope, client_msg_id):
@@ -2190,6 +2269,22 @@ counts.known, counts.asked = counts.known + 4000, counts.asked + 12
 check("…said again each second while Keys is open: pieces asked again "
       "show as they come", settle(lambda: "0.3% of pieces asked again" in
                                    row.hint.text, 4), row.hint.text)
+# 22.1 (BW35): bob's engine says the relay's limit holds his screen back
+# (test_video.py holds when it does)
+engine_b.account = lambda real=engine_b.account: dict(real(), held="relay")
+check("22.1: bob's screen held back by the relay's limit: his state word "
+      "says so, alice's Keys › Connection says it after his kbit/s, and "
+      "each side's log once (this relay states no kbit/s: no limits named)",
+      settle(lambda: "by the relay's limit" in row.hint.text and
+             len(logged("The picture is held at")) == 2, 6) and
+      alice.call.rc_state["pic"].get("by") == "relay" and
+      all(line.endswith("by the relay's limit")
+          for line in logged("The picture is held at")),
+      (row.hint.text, logged("The picture is held at")))
+del engine_b.account
+check("…no longer once his word does not say it; the line not said again",
+      settle(lambda: "held at" not in row.hint.text, 6) and
+      len(logged("The picture is held at")) == 2, row.hint.text)
 engine_a.video.pictures += 40
 real_clipboard, M.Clipboard = M.Clipboard, FakeClipboard
 FakeClipboard.held, FakeClipboard.put = "", []
@@ -2211,6 +2306,8 @@ check("Copy details: the session's lines and counts on the clipboard",
 check("…and no name, address, key or network address in them",
       not [p for p in private if p and p in copied],
       [p for p in private if p and p in copied])
+check("…and the line of the relay's limit holding his picture back (22.1)",
+      "The picture is held at" in copied, copied)
 keys_sheet.dismiss()
 alice.release_control()
 check("alice releases: each side's log says how the session went, once: "

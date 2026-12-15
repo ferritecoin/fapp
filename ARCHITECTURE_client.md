@@ -761,6 +761,21 @@ on the side controlling, and the summary kept with the computer's last
 sessions. The computer's state word says how its screen is sent
 (`"pic"`).
 
+**A relay's limit, said (22.1).** What a relay takes from one sender in
+a call (`/api/health`'s `call_kbps` and `call_pps`) is read again as
+each call begins (`ApiClient.features(fresh=True)` from `_place_call`
+and `_prepare_incoming`: one request of `FEATURES_FRESH_WAIT`, the last
+answer kept when it fails), so a limit its operator changed holds from
+the next call. A shared screen is planned under it, and nothing is
+dropped for it. While the picture fills the ceiling the way allows
+(`CallEngine._held_by`: `REPAIR_FILL` of it, `SCREEN_HELD_CHECKS` checks
+running), the engine says which way holds it (`account()`'s `held`, one
+of `SCREEN_HELD_BY`: the relay's limit, or the WebSocket's least rate),
+the computer's state word carries it (`"pic"`'s `"by"`), and the side
+controlling is told once a session for each cause
+(`SessionAccount._held_line`), in *Keys › Connection*
+(`remote_connection_words`) and in *Copy details*.
+
 **A curtain (22.0, Windows).** With *Curtain while used from afar* on,
 `RemoteCurtain` (a thread of its own) covers every screen with a window
 Windows keeps out of copies of the screen (`WDA_EXCLUDEFROMCAPTURE`) and
@@ -899,7 +914,7 @@ Requests are signed with the identity's key over the relay's time
 
 | Call | For |
 | --- | --- |
-| `GET /api/health` | Is it there, and what it offers (`features()`: blobs, calls, rooms, simulcast, …) |
+| `GET /api/health` | Is it there, and what it offers (`features()`: blobs, calls, rooms, simulcast, …; a call's limits for each sender, read again as a call begins: 22.1) |
 | `POST /api/register`, `GET /api/username/available`, `GET /api/users/lookup`, `DELETE /api/users/me` | The directory |
 | `POST /api/messages/send`, `/send_many` | Sending sealed envelopes |
 | `GET /api/messages/sync`, `POST /api/messages/ack`, `/read`, `GET /api/events/sync` | Polling, custody, receipts |
@@ -1189,7 +1204,7 @@ the fact.
 | change the Before you leave list | `remote_checklist`, `RemoteAccessSheet`; reading Windows: `windows_signs_in_by_itself`, `windows_screen_locks_itself` |
 | change how a shared screen spends bits | `frame_signature`, `SCREEN_SETTLE`, `SCREEN_TRIFLE`, `SCREEN_STILL` (22.0), `VIDEO_SCREEN_KEY_EVERY`, `SCREEN_VBV` (`FfmpegVideoCoder.poll`, `FfmpegEncoder._buffer`); `SCREEN_STEPS`, `screen_steps`, `CallEngine._plan_screen`, `_delay_grew`; Data saver: `remote_saver`, `REMOTE_SAVER_KBPS`; the size and rate asked (21.2): `remote_limit_word`, `screen_ask`, `REMOTE_LINES`, `REMOTE_RATES`, `remote_view_rows` |
 | change how a lost piece is mended (22.0) | asking: `VideoAssembler.gather`, `asks`, `expire_held`, `VideoReceiver._repair`, `PKT_VNACK`; answering: `KeptPieces`, `CallEngine._asked`, `_send_repairs`; parity: `parity_pieces`, `_rebuild`, `_parity_size`, `PARITY_GROUPS`; the rate: `_share`, `_step_repaired`, `_video_room`, `SCREEN_START`, `REPAIR_*`; a narrow way: `_way_delay`, `_start_again`, `_below`, `RISE_HOLD`, `SCREEN_LEAST`; the stream's end: `VideoAssembler.told` |
-| change what a session says of itself (22.0) | `SessionAccount`, `CallEngine.account`, `RemoteControlMixin._account_*`, `remote_connection_words`, `REMOTE_NO_PICTURE` |
+| change what a session says of itself (22.0) | `SessionAccount`, `CallEngine.account`, `RemoteControlMixin._account_*`, `remote_connection_words`, `REMOTE_NO_PICTURE`; what holds the picture back (22.1): `CallEngine._held_by`, `SCREEN_HELD_BY`, `SessionAccount._held_line` |
 | change how a computer draws pictures (22.0) | `rows_drawable`, `VIDEO_ROWS_FROM`, `i420_rows`, `YuvPicture.prove`, `CHIPS_IN_SOFTWARE`; sizes offered: `REMOTE_LINES`, `remote_line_choices` |
 | change the curtain (22.0) | `RemoteCurtain`, `CURTAIN_*`, `curtain_drops`, `curtain_desktop_ours`; `RemoteControlMixin._curtain_*` |
 | change the watcher | `guard_loop`, `GUARD_*`, `guard_tell`, `guard_beat`, `_guard_alive`; the app's side: `FextApp.keep_running`, `_guard_beat`, `guard_closed` |

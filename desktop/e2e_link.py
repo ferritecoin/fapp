@@ -24,6 +24,13 @@ link draws its losses from a seed. The sessions, one after another:
                       off, and from then on the picture comes as well as
                       in a session that never repaired (the same link,
                       the controller's repair off from its start)
+  2,000 kbit/s        22.1 (BW35): the stand-in states (and keeps) a lower
+                      limit from then on, as a relay whose settings were
+                      changed while the computer ran, and the desktop
+                      changes all over (a film): that call plans with the
+                      new limit, the picture is held at what it leaves
+                      and each side's log says so once, nothing is
+                      refused, and the pictures keep coming
 
 The relay's stand-in, the away computer's home and its start are
 desktop/e2e_remote.py's.
@@ -46,6 +53,10 @@ WINDOWS = sys.platform == "win32"
 #: relay's own words in /api/health; a burst of 600 packets, the
 #: stand-in's own.
 CALL_PPS, CALL_KBPS, CALL_BURST = 1000, 8000, 600
+#: 22.1 (BW35): the kbit/s it states, and keeps, for the last session:
+#: under what the screen may take at 480 lines (its top step, 2,300), so
+#: the relay's limit holds back a picture that fills what it leaves.
+LIMITED_KBPS = 2000
 #: The screen's lines asked for: small enough for a slow runner to code
 #: 30 times a second, large enough that a picture is several pieces.
 LINES = 480
@@ -53,6 +64,7 @@ LINES = 480
 #: ms, loss % each way, the length of a run of losses (0: one at a time).
 HOME = (10000, 50000, 65536, 30)
 LOSSY, SLOW = HOME + (3, 0), (1000, 20000, 65536, 30, 0, 0)
+CLEAN = HOME + (0, 0)
 #: Seconds measured after the first picture.
 MEASURE, MEASURE_SHORT = 20, 12
 #: 22.0 (G): the longest wait between two pictures, seconds, once a share
@@ -61,10 +73,13 @@ MEASURE, MEASURE_SHORT = 20, 12
 SETTLED_WAIT = 1.0
 
 
-# ---- the desktop behind (python e2e_link.py --moving PICTURE W H) -----------
-def moving(picture: str, width: int, height: int) -> None:
+# ---- the desktop behind (python e2e_link.py --moving PICTURE W H [busy]) ----
+def moving(picture: str, width: int, height: int, busy: bool = False) -> None:
     """A window over the whole screen with things happening on it, 30
-    times a second: a box crossing a photograph's grain, a bar ticking."""
+    times a second: a box crossing a photograph's grain, a bar ticking.
+    22.1: `busy`, a grain of its own over the photograph, new all over at
+    each picture (as a film played full screen): more than a relay's
+    lowered limit leaves room for, where the box and bar take far less."""
     os.environ.update(KIVY_NO_ARGS="1", KIVY_NO_CONSOLELOG="1")
     from kivy.config import Config
     for key, value in (("position", "custom"), ("left", "0"), ("top", "0"),
@@ -75,6 +90,7 @@ def moving(picture: str, width: int, height: int) -> None:
     from kivy.clock import Clock
     from kivy.core.window import Window
     from kivy.graphics import Color, Rectangle
+    from kivy.graphics.texture import Texture
     from kivy.uix.image import Image
 
     class Moving(App):
@@ -85,7 +101,13 @@ def moving(picture: str, width: int, height: int) -> None:
                 pass
             wall = Image(source=picture, fit_mode="fill")
             side = height // 6
+            grain = Texture.create(size=(width // 8, height // 8),
+                                   colorfmt="rgb") if busy else None
             with wall.canvas.after:
+                if grain is not None:
+                    grain.mag_filter = "linear"
+                    Color(1, 1, 1)
+                    Rectangle(texture=grain, pos=(0, 0), size=(width, height))
                 Color(0.9, 0.3, 0.1)
                 box = Rectangle(pos=(0, height // 2), size=(side, side))
                 Color(0.1, 0.1, 0.1)
@@ -95,6 +117,9 @@ def moving(picture: str, width: int, height: int) -> None:
 
             def move(_dt):
                 ticks[0] += 1
+                if grain is not None:
+                    grain.blit_buffer(os.urandom(grain.width * grain.height
+                                                 * 3), colorfmt="rgb")
                 box.pos = ((ticks[0] * width // 90) % (width - side),
                            height // 2)
                 bar.size = (side // 4 + (ticks[0] * 37) % (width // 3),
@@ -105,7 +130,8 @@ def moving(picture: str, width: int, height: int) -> None:
 
 
 if len(sys.argv) > 4 and sys.argv[1] == "--moving":
-    moving(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
+    moving(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]),
+           busy=sys.argv[5:] == ["busy"])
     os._exit(0)
 
 
@@ -142,10 +168,11 @@ def load(path: Path, name: str):
 
 class Budget:
     """What the stand-in takes from one sender a second, the limits the
-    real relay states: packets and bytes, each a bucket."""
+    real relay states (`kbps`, as the stand-in states it for the call):
+    packets and bytes, each a bucket."""
 
-    def __init__(self) -> None:
-        self.rate = CALL_KBPS * 125
+    def __init__(self, kbps: int) -> None:
+        self.rate = kbps * 125
         self.packets, self.bytes = float(CALL_BURST), float(self.rate)
         self.at = time.monotonic()
 
@@ -161,9 +188,10 @@ class Budget:
         return True
 
 
-def stand_in_port(e2e, M):
+def stand_in_port(e2e, M, relay):
     """e2e_remote.py's call port, keeping the limits the real relay states
-    for each sender, and dropping the packet types in `drop` (a relay that
+    for each sender (the kbit/s as `relay` states it when the call's first
+    packet comes), and dropping the packet types in `drop` (a relay that
     drops PKT_VNACK, none known; 22.0 must still do as well as 21.2.2
     then)."""
 
@@ -204,8 +232,8 @@ def stand_in_port(e2e, M):
                 if data[0] in self.drop:
                     self.dropped += 1
                     continue
-                if not self.budgets.setdefault((tag, role),
-                                               Budget()).take(len(data)):
+                if not self.budgets.setdefault(
+                        (tag, role), Budget(relay.call_kbps)).take(len(data)):
                     self.refused += 1
                     continue
                 self.sock.sendto(data, ends[1 - role])
@@ -246,6 +274,7 @@ def main() -> int:
     e2e.MAIN = main_py
     work = Path(tempfile.mkdtemp(prefix="fext-link-"))
     relay = e2e.Relay()
+    relay.call_kbps = CALL_KBPS        # 22.1: one session states less
     health = e2e.RelayHandler.do_GET
 
     def do_get(handler):
@@ -254,7 +283,7 @@ def main() -> int:
             return handler._answer(200, {
                 "ok": True, "version": "stand-in", "features": ["calls"],
                 "call_udp": handler.server.udp_port, "call_pps": CALL_PPS,
-                "call_kbps": CALL_KBPS})
+                "call_kbps": handler.server.call_kbps})
         return health(handler)
     e2e.RelayHandler.do_GET = do_get
     threading.Thread(target=relay.serve_forever, daemon=True).start()
@@ -262,7 +291,7 @@ def main() -> int:
     os.environ.pop("FEXT_CALL_LOOPBACK", None)    # the relay's way alone
     from kivy.clock import Clock
     from kivy.core.window import Window
-    port = stand_in_port(e2e, M)
+    port = stand_in_port(e2e, M, relay)
     port.start()
     M.save_pref("remote_lines", LINES)
 
@@ -346,14 +375,14 @@ def main() -> int:
             return 1
         _left, _top, wide, high = e2e.screen()
         make_picture(work / "desktop.png", wide, high)
+        desktop = [sys.executable, str(Path(__file__).resolve()), "--moving",
+                   str(work / "desktop.png"), str(wide), str(high)]
         procs["moving"] = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "--moving",
-             str(work / "desktop.png"), str(wide), str(high)],
-            stdout=open(work / "moving.out.txt", "ab"),
+            desktop, stdout=open(work / "moving.out.txt", "ab"),
             stderr=subprocess.STDOUT)
         wait(lambda: False, 3)
         print(f"a {wide}x{high} screen, asked at {LINES} lines", flush=True)
-        return sessions(M, alice, B, relay, port, wait, work, procs)
+        return sessions(M, alice, B, relay, port, wait, work, procs, desktop)
     finally:
         try:
             alice.end_call()
@@ -364,8 +393,9 @@ def main() -> int:
             proc.kill()
 
 
-def sessions(M, alice, B, relay, port, wait, work, procs) -> int:
-    """The sessions, one after another, and what each must show."""
+def sessions(M, alice, B, relay, port, wait, work, procs, desktop) -> int:
+    """The sessions, one after another, and what each must show
+    (`desktop`: the command that shows the moving desktop)."""
 
     def receiver():
         video = alice.call_video(False)
@@ -388,13 +418,15 @@ def sessions(M, alice, B, relay, port, wait, work, procs) -> int:
         return call is not None and not call.ended and \
             alice.controlling(call)
 
-    def connect(name, link, drop=()):
+    def connect(name, link, drop=(), kbps=CALL_KBPS):
         """A session through `link`, the relay dropping the packet types in
-        `drop`: seconds from its answer to its first picture (None: none;
-        the stand-in's signalling, polled, is not the link's)."""
+        `drop` and stating (and keeping) `kbps` for each sender: seconds
+        from its answer to its first picture (None: none; the stand-in's
+        signalling, polled, is not the link's)."""
         router, via = start_link(link, port.port, work / f"{name}.netsim")
         procs[name] = router
         relay.udp_port, port.drop = via, set(drop)
+        relay.call_kbps = kbps
         alice.open_conversation(B)
         began = time.monotonic()
         if not alice.connect_remote(B) or not wait(controlled, 60):
@@ -556,6 +588,50 @@ def sessions(M, alice, B, relay, port, wait, work, procs) -> int:
               f"{never['keys'] if never else '-'}", never is not None and
               sum(dropped["pictures"]) >= sum(never["pictures"]) / 2 and
               dropped["keys"] <= 2 * never["keys"] + 3, (dropped, never))
+
+    print(f"\n22.1: the relay states {LIMITED_KBPS:,} kbit/s for each sender "
+          f"from now on, the desktop changing all over: the picture is held "
+          f"at what that leaves, and said")
+    # The box and bar alone take a tenth of what it leaves (480 lines): a
+    # picture that does not fill its ceiling is held back by nothing. Up
+    # while the session is placed (a session is held only after seconds).
+    procs["busy"] = subprocess.Popen(
+        desktop + ["busy"], stdout=open(work / "busy.out.txt", "ab"),
+        stderr=subprocess.STDOUT)
+    away_log = work / "away" / ".fext" / M.REMOTE_LOG
+
+    def held_lines():
+        """Each side's log's lines saying the way's limit holds the
+        picture back: (the controller's, the computer's)."""
+        theirs = away_log.read_text("utf-8").splitlines() \
+            if away_log.exists() else []
+        return tuple([line for line in lines if "The picture is held" in line]
+                     for lines in (M.remote_log_lines(), theirs))
+    before, refused = [len(lines) for lines in held_lines()], port.refused
+    took = connect("limited", CLEAN, kbps=LIMITED_KBPS)
+    check("the screen's first picture came", took is not None)
+    if took is not None:
+        wait(lambda: all(len(lines) > n for lines, n in
+                         zip(held_lines(), before)), 30)
+        picture = (alice.call.rc_state or {}).get("pic") \
+            if alice.call is not None else None
+        print(f"  limited: their picture as told: {picture}", flush=True)
+        got = measure("limited", MEASURE_SHORT)
+        said = [lines[n:] for lines, n in zip(held_lines(), before)]
+        limit = (f"by the relay's limit ({LIMITED_KBPS} kbit/s and {CALL_PPS} "
+                 f"packets a second for each sender)")
+        check(f"each side's log says once that the relay's limit holds the "
+              f"picture back, and names it ("
+              f"{said[0][-1][17:] if said[0] else 'not said'})",
+              [len(lines) for lines in said] == [1, 1] and
+              all(limit in line for lines in said for line in lines), said)
+        check(f"the stand-in refused nothing ({port.refused - refused} "
+              f"packets over its limits)", port.refused == refused)
+        check(f"...and the pictures kept coming: {got['none']} seconds of "
+              f"{MEASURE_SHORT} without one (at most 1)", got["none"] <= 1,
+              got["pictures"])
+    hang_up("limited")
+    procs.pop("busy").kill()
     passed = sum(RESULTS)
     print(f"\n  {passed}/{len(RESULTS)} passed")
     return 0 if passed == len(RESULTS) else 1

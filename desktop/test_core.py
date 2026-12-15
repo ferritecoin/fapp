@@ -23,6 +23,9 @@ HOME = tempfile.mkdtemp(prefix="fext-core-")
 os.environ["HOME"] = HOME
 os.environ["USERPROFILE"] = HOME                 # Path.home() on Windows
 os.environ["FEXT_LANG"] = "en"          # the English the checks read
+# 22.1: a call's beginning is checked against a stand-in relay; whatever
+# fails, no request ever goes to a real one.
+os.environ["FEXT_SERVER_HOST"] = "127.0.0.1:1"
 
 RESULTS = []
 
@@ -1570,6 +1573,137 @@ except ValueError as exc:
 check("a heartbeat longer than what is left of the wait ends the wait, "
       "and does not end the worker", waited is not None and waited < 1.0,
       why or waited)
+
+
+# =============================================================================
+print("\n22.1 (BW35): the relay's limits, read again as a call begins")
+# What a relay states a call may send (call_kbps, call_pps in /api/health)
+# was read once a run: a limit changed on it was used only once the app had
+# started again. A call's beginning now asks again, briefly; a pass renewed
+# mid-call does not (its engine keeps the limits it began with).
+import http.server                                             # noqa: E402
+import types                                                   # noqa: E402
+
+
+class LimitsRelay(http.server.BaseHTTPRequestHandler):
+    """A stand-in relay: /api/health states the limits in `said`, `late`
+    seconds late, and counts how often it is asked; any other path gives
+    a pass to a call port nothing is sent to here."""
+    said, late, asked = {"call_kbps": 8000, "call_pps": 1000}, 0.0, 0
+
+    def log_message(self, *_a):
+        pass
+
+    def do_GET(self):
+        if self.path.startswith("/api/health"):
+            LimitsRelay.asked += 1
+            time.sleep(LimitsRelay.late)
+            body = dict(LimitsRelay.said, ok=True, features=["calls"],
+                        call_udp=9)
+        else:
+            body = {"ticket": "pass", "udp": 9, "ttl": 60}
+        raw = json.dumps(body).encode("utf-8")
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except OSError:                    # the app no longer waited
+            pass
+
+
+class MadeEngine:
+    """A call's engine as FextApp._new_engine makes it: the relay's limits
+    it was given; nothing started, nothing sent."""
+    relay_ok = True
+
+    def __init__(self, *_a, relay_pps=0, relay_kbps=0, **_kw):
+        self.limits, self.renewed = (relay_kbps, relay_pps), None
+
+    def start(self):
+        pass
+
+    def candidates(self):
+        return []
+
+    def set_keys(self, _keys):
+        pass
+
+    def add_candidates(self, _cands):
+        pass
+
+    def set_send_codecs(self, *_a):
+        pass
+
+    def renew(self, relay, ticket):
+        self.renewed = (relay, ticket)
+
+
+site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LimitsRelay)
+site.daemon_threads = True               # a late answer keeps nothing open
+threading.Thread(target=site.serve_forever, daemon=True).start()
+M.ENDPOINT._base = "http://127.0.0.1:%d" % site.server_address[1]
+api = M.ApiClient(alice.keys)
+sent_ops = []
+calling = types.SimpleNamespace(
+    api=api, ui_queue=queue.Queue(), _call_ws_send=lambda *_a: True,
+    _attach_call_video=lambda *_a: None,
+    _await_relay=M.FextApp._await_relay,
+    _send_control_to=lambda _peer, op, _what: sent_ops.append(op["op"])
+    or True)
+for name in ("_call_relay", "_new_engine", "_place_call", "_prepare_incoming",
+             "_renew_call_pass"):
+    setattr(calling, name, getattr(M.FextApp, name).__get__(calling))
+first = api.features()                          # as the app starts
+LimitsRelay.said = {"call_kbps": 2000, "call_pps": 600}   # changed there
+asked = LimitsRelay.asked
+cached = api.features()
+real_engine, M.CallEngine = M.CallEngine, MadeEngine
+try:
+    placed = M.Call(bob.address, outgoing=True)
+    calling._place_call(placed)
+    rung = M.Call(bob.address, outgoing=False)
+    rung.their_key = M.new_call_key()[1]
+    calling._prepare_incoming(rung)
+    check("a limit changed on the relay is used from the next call: the "
+          "caller's side and the one called each ask /api/health again as "
+          "the call begins, and the engine is made with what it says now",
+          (first["call_kbps"], cached["call_kbps"]) == (8000, 8000) and
+          LimitsRelay.asked == asked + 2 and
+          placed.engine.limits == rung.engine.limits == (2000, 600) and
+          sent_ops == ["call", "ringing"],
+          (first, cached, LimitsRelay.asked - asked, placed.engine.limits,
+           rung.engine.limits, sent_ops))
+    LimitsRelay.said = {"call_kbps": 3000, "call_pps": 700}
+    asked = LimitsRelay.asked
+    calling._renew_call_pass(placed)            # a thread of its own
+    until = time.monotonic() + 5.0
+    while placed.engine.renewed is None and time.monotonic() < until:
+        time.sleep(0.02)
+    check("a pass renewed mid-call does not ask again: the engine keeps the "
+          "limits it began with", placed.engine.renewed is not None and
+          placed.engine.renewed[1] == "pass" and
+          LimitsRelay.asked == asked and
+          placed.engine.limits == (2000, 600) and
+          api.features()["call_kbps"] == 2000,
+          (placed.engine.renewed, LimitsRelay.asked - asked))
+    LimitsRelay.late = M.FEATURES_FRESH_WAIT + 2.0
+    late = M.Call(bob.address, outgoing=True)
+    began = time.monotonic()
+    calling._place_call(late)
+    took = time.monotonic() - began
+    check(f"a relay that does not answer within FEATURES_FRESH_WAIT "
+          f"({M.FEATURES_FRESH_WAIT:g} s; it answered {LimitsRelay.late:g} s "
+          f"late): the limits it stated before stay in use, and the call "
+          f"begins all the same, {took:.1f} s on",
+          late.engine is not None and late.engine.limits == (2000, 600) and
+          sent_ops[-1] == "call" and took < LimitsRelay.late - 0.5 and
+          api.features()["call_kbps"] == 2000,
+          (late.engine and late.engine.limits, sent_ops, took))
+finally:
+    M.CallEngine = real_engine
+    LimitsRelay.late = 0.0
 
 
 # =============================================================================

@@ -292,6 +292,96 @@ check("...and the tick the first packet comes in, the plan already sees "
       "the way it came by", seen == ["ws"], seen)
 eng.sock.close()
 
+print("\n22.1 (BW35): what holds a shared screen's ceiling")
+
+
+def held_screen(path, relay_kbps=2000, relay_pps=1000):
+    """A call's engine sharing its screen (1,440 lines, 30 a second) with a
+    peer that repairs, the way `path`, the relay stating `relay_kbps` and
+    `relay_pps` (13.2's: 1,000) for each sender; its checks made by hand,
+    two seconds apart: check(fill) is the next, after `fill` of the
+    screen's ceiling went out meanwhile (a coder filling it sends all of
+    it), and gives what the engine's account says holds the screen back
+    ("held"), and the ceiling then."""
+    engine = M.CallEngine(os.urandom(16).hex(), os.urandom(8), 0, None, "",
+                          on_event=lambda *_a: None, relay_pps=relay_pps,
+                          relay_kbps=relay_kbps)
+    engine.path, engine.media = path, {"flags": 4, "shows": {}}
+    engine.screen_ask = (1440, 30)
+    seen = {"at": 100.0, "known": 0}
+
+    def check_at(fill):
+        seen["known"] += 500                    # clean: none missed
+        engine.their_media = {"shows": {"v": (0, 0), "s": (2560, 1440)},
+                              "whole": 0, "lost": 0, "decoders": ["h264"],
+                              "repairs": True, "pieces": (seen["known"], 0)}
+        engine._vbytes["s"] += int(fill * engine._vkbps.get("s", 0) *
+                                   1000 / 8 * 2.0)
+        engine._adapt_video(seen["at"])
+        seen["at"] += 2.0
+        return engine.account()["held"], engine._vkbps["s"]
+    return engine, check_at
+
+
+eng, check_at = held_screen("relay")
+room = eng._video_room()
+start = next(k for k in M.screen_steps(1440, 30) if k <= M.SCREEN_START)
+went = [check_at(1.0) for _ in range(2 + M.SCREEN_HELD_CHECKS)]
+accounted = eng.account()
+check(f"through a relay stating 2,000 kbit/s, a coder filling its ceiling: "
+      f"the screen begins at SCREEN_START's step ({start}), its ceiling is "
+      f"the room the relay's limit leaves ({room} kbit/s) from the second "
+      f"check, and it is held \"relay\" only once filled for "
+      f"SCREEN_HELD_CHECKS ({M.SCREEN_HELD_CHECKS}) checks running (what "
+      f"went out before the second filled the ceiling before it); the "
+      f"account names the relay's limits too",
+      room == 2000 - eng.kbps - 64 and
+      went == [(None, start)] + [(None, room)] * M.SCREEN_HELD_CHECKS +
+      [("relay", room)] and accounted["ceiling"] == room and
+      (accounted["relay_kbps"], accounted["relay_pps"]) == (2000, 1000),
+      went)
+ended = [check_at(0.2)] + [check_at(1.0) for _ in range(M.SCREEN_HELD_CHECKS)]
+check("...it ends at the first check the picture does not fill it, and is "
+      "held again only after SCREEN_HELD_CHECKS checks filled running",
+      [held for held, _top in ended] ==
+      [None] * M.SCREEN_HELD_CHECKS + ["relay"], ended)
+eng.media["flags"] = 0                    # the share ends while it is held
+ended = check_at(1.0)
+eng.media["flags"] = 4
+again = check_at(1.0)
+check("...a share that ends while held is held no more, and one begun "
+      "again in the same call does not begin held",
+      ended[0] is None and again[0] is None, (ended, again))
+eng.sock.close()
+eng, check_at = held_screen("relay")
+still = [check_at(0.2) for _ in range(8)]
+check("...a desktop that sends a fifth of the ceiling, under the same "
+      "ceiling: held back by nothing", [held for held, _top in still] ==
+      [None] * 8 and still[-1][1] == room, still)
+eng.sock.close()
+eng, check_at = held_screen("relay", relay_kbps=100000, relay_pps=20000)
+roomy = [check_at(1.0) for _ in range(8)]
+check("a relay stating 100,000 kbit/s (and 20,000 packets a second; at "
+      "13.2's 1,000 its packets alone leave 7,440 kbit/s, under a 1,440-line "
+      "screen's top): the screen rises to its own top, held by nothing",
+      [held for held, _top in roomy] == [None] * 8 and
+      roomy[-1][1] == M.screen_top(1440, 30), roomy)
+eng.sock.close()
+eng, check_at = held_screen("ws")
+linked = [check_at(1.0) for _ in range(1 + M.SCREEN_HELD_CHECKS)]
+check("over the message link: the ladder's least from the first check, "
+      "held \"ws\" once filled for SCREEN_HELD_CHECKS checks running",
+      linked == [(None, M.VIDEO_LADDER[0].kbps)] * M.SCREEN_HELD_CHECKS +
+      [("ws", M.VIDEO_LADDER[0].kbps)], linked)
+eng.sock.close()
+never = []
+for path in ("direct", None):
+    eng, check_at = held_screen(path)
+    never.append([check_at(1.0)[0] for _ in range(8)])
+    eng.sock.close()
+check("straight between the devices (no budget), or with no way heard (its "
+      "own words say so): never held", never == [[None] * 8] * 2, never)
+
 print("\n22.0 (D): a computer draws a picture near its own size from its "
       "decoder's rows; a screen's own size (NATIVE32)")
 import logging                                                # noqa: E402

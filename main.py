@@ -2596,7 +2596,7 @@ REQUIRE_TLS = _os.environ.get("FEXT_REQUIRE_TLS", "") not in ("", "0", "false")
 
 APP_NAME = "Ferritext"
 #: Must equal `version` in buildozer.spec — CI refuses to build if not.
-APP_VERSION = "22.0.0"
+APP_VERSION = "22.1.0"
 
 # The identity/QR payload keeps carrying the ORIGINAL tag. It is wire data
 # that older clients already produce and consume, so renaming the app must
@@ -2802,6 +2802,12 @@ WS_RECONNECT_MAX = 30.0         # cap for offline exponential backoff
 # pure-Python ECDSA verify can hold a request for tens of milliseconds more.
 # 8s was tight enough that ordinary latency looked like failure on a phone.
 REQUEST_TIMEOUT = 20 if IS_MOBILE else 12
+#: 22.1 (BW35): a call's beginning asks the relay for its limits again
+#: (ApiClient.features(fresh=True)), once, waiting this many seconds at the
+#: most to connect and as many for the answer: a call must not start late
+#: for it (REQUEST_TIMEOUT is 12 to 20 s, and a request is tried again). A
+#: relay slower than that keeps the limits it stated before for this call.
+FEATURES_FRESH_WAIT = 2.0
 FOREGROUND_RECONNECT_MAX = 6.0  # backoff cap while the app is on screen
 MAX_MESSAGE_CHARS = 4000        # sanitization cap for outgoing text
 CHAT_PAGE_SIZE = 60             # messages materialised per chat page
@@ -11328,6 +11334,11 @@ class CallEngine(threading.Thread):
         self._vrestart: set = set()
         self._vsettle: dict = {}          # track -> started again, until
         self._shigh = False               # the delay high at the last check
+        # 22.1 (BW35): the way whose limit sets the screen's ceiling while
+        # the picture fills it, and the checks it has run so far (_held_by);
+        # the way, once it has run SCREEN_HELD_CHECKS (account(): "held").
+        self._sheld_run: tuple = (None, 0)
+        self._sheld: Optional[str] = None
         # ...and counted for the session's account (O), since the call
         # began: pieces sent (parity among them: pieces_parity), sent
         # again, asked for by this side and come back, and rebuilt from
@@ -11835,6 +11846,10 @@ class CallEngine(threading.Thread):
                 self._vrung.pop(track, None)
                 self._vhidden.pop(track, None)
                 self._vplanned.pop(track, None)
+                if track == "s":
+                    # 22.1: no screen shared, none held: a later share in
+                    # this call must not begin as the last one ended
+                    self._sheld_run, self._sheld = (None, 0), None
                 continue
             if track == "s":                          # 19.0.1 (MOBILE191)
                 self._plan_screen(loss, codec, now, share, grew, high)
@@ -12109,7 +12124,8 @@ class CallEngine(threading.Thread):
         with a peer that repairs, `share` decides, not `loss`
         (_step_repaired, with the delay read for it: `grew`, `high`); and
         never above SCREEN_MOST. 22.0 (G): nor above a ceiling below the
-        last step (_sbelow)."""
+        last step (_sbelow). 22.1 (BW35): which way's limit, if any, holds
+        the picture back (_held_by)."""
         step, clean = self._sstep, self._vclean.get("s", 0)
         if share is not None:                         # 22.0 (T)
             step, clean = self._step_repaired(share, step, clean, codec, now,
@@ -12134,12 +12150,34 @@ class CallEngine(threading.Thread):
         if self.screen_cap:
             kbps = min(kbps, self.screen_cap)
         budget = self._video_room()                     # 22.0 (F): room
+        # 22.1 (BW35): the way's limit sets the ceiling when its room is
+        # the lowest of all that cap it
+        way = self.path if budget is not None and budget < kbps else None
         if budget is not None:
             kbps = min(kbps, budget)
         told, size = self._vkbps.get("s", kbps), (short, codec, fps)
         if self._vplanned.get("s") != size or abs(kbps - told) > told // 10:
             self._vplanned["s"], self._vkbps["s"] = size, kbps
             self._on_event("video_plan", ("s", (short, fps, kbps), codec))
+        self._held_by(way)
+
+    def _held_by(self, way: Optional[str]) -> None:
+        """22.1 (BW35), at each check of the screen's plan. `way`: the way
+        whose limit set the ceiling at this check (_video_room was the
+        lowest cap; "relay" or "ws", else None). That limit holds the
+        picture back only while the picture fills the ceiling (what went
+        out at the last check, _sent, REPAIR_FILL of it or more): once so
+        for SCREEN_HELD_CHECKS checks running, `_sheld` names the way
+        (account(): "held"); it is None again at the first check that is
+        not so. It only tells: the plan is not changed by it."""
+        fills = self._sent.get("s", 0.0) >= REPAIR_FILL * self._vkbps["s"]
+        was, run = self._sheld_run
+        if way in SCREEN_HELD_BY and fills:
+            self._sheld_run = (way, run + 1 if way == was else 1)
+        else:
+            self._sheld_run = (None, 0)
+        way, run = self._sheld_run
+        self._sheld = way if run >= SCREEN_HELD_CHECKS else None
 
     def _parity_size(self, share: Optional[float],
                      narrow: bool = False) -> int:
@@ -12299,7 +12337,11 @@ class CallEngine(threading.Thread):
         at the last check); whether pieces are sent again in this call;
         this side's screen's ceiling, the kbit/s it sent at the last check
         and its bytes sent; the other side's pictures decoded, whole and
-        lost. Nothing is worked out on this engine's thread for it."""
+        lost. 22.1 (BW35): the way whose limit holds this side's screen
+        back ("held": SCREEN_HELD_BY's, or None), and the relay's limits
+        for each sender this call began with (kbit/s, 0 where the relay
+        states none; packets a second). Nothing is worked out on this
+        engine's thread for it."""
         video = self.video
         counts = video.pieces(self.video_who) if video is not None else \
             PieceCounts()
@@ -12319,7 +12361,8 @@ class CallEngine(threading.Thread):
                 "ceiling": self._vkbps.get("s"),
                 "sending": self._sent.get("s"), "bytes": screen_bytes,
                 "pictures": video.pictures if video is not None else 0,
-                "whole": whole, "lost": lost}
+                "whole": whole, "lost": lost, "held": self._sheld,
+                "relay_kbps": self.relay_kbps, "relay_pps": self.relay_pps}
 
     def hangup(self) -> None:
         """Tell the other side straight away (the 'end' message follows
@@ -13592,6 +13635,19 @@ SCREEN_LEAST = 200
 #: A screen's ceiling, kbit/s, at the most: SCREEN_VBV of a second of it is
 #: VIDEO_MAX_PIECES pieces, the largest picture a receiver takes.
 SCREEN_MOST = int(VIDEO_MAX_PIECES * VIDEO_PIECE_BYTES * 8 / 1000 / SCREEN_VBV)
+#: 22.1 (BW35, the owner's 10 Dec note: a limit reached is said, quietly,
+#: not dropped): the ways whose own limit can hold a shared screen's
+#: ceiling (CallEngine._held_by), as its state word names them ("by" in
+#: "pic"): the relay's call port (what it states in /api/health) and the
+#: message link (the ladder's least). Straight between the devices there
+#: is no limit; with no way heard, the way's own words say so already.
+SCREEN_HELD_BY = ("relay", "ws")
+#: ...and it holds the picture back only while the picture fills that
+#: ceiling (REPAIR_FILL of it sent), for this many checks running (a check
+#: every one or two seconds): a session's first whole picture fills any
+#: ceiling for a moment, and a still desktop under it is held back by
+#: nothing.
+SCREEN_HELD_CHECKS = 3
 #: A piece's flags: a key frame, the picture's first piece; the low two
 #: bits are its layer (0 the smallest of a room's three sizes).
 VIDEO_KEY, VIDEO_START, VIDEO_LAYER = 0x80, 0x40, 0x03
@@ -21162,14 +21218,21 @@ VIDEO_CODEC_NAMES = {"h264": "H.264", "hevc": "HEVC", "av1": "AV1"}
 def sanitize_picture_word(raw) -> Optional[dict]:
     """A computer's "pic" (its shared screen as it is sent now: size, rate,
     codec, ceiling and kbit/s sent at its last check), each field checked;
-    None for anything else, or from a Ferritext before 22.0."""
+    None for anything else, or from a Ferritext before 22.0. 22.1 (BW35):
+    and "by", the way whose limit holds it back (SCREEN_HELD_BY's), kept
+    only when it is one of those; a "pic" without it (22.0's) is as
+    before. A 22.0 app reading 22.1's keeps only the fields above."""
     if not isinstance(raw, dict) or raw.get("c") not in VIDEO_CODECS:
         return None
     got = {"w": _int(raw.get("w"), 1, 16384),
            "h": _int(raw.get("h"), 1, 16384), "f": _int(raw.get("f"), 1, 240),
            "c": raw["c"], "top": _int(raw.get("top"), 0, 100000),
            "kbps": _int(raw.get("kbps"), 0, 100000)}
-    return None if None in got.values() else got
+    if None in got.values():
+        return None
+    if raw.get("by") in SCREEN_HELD_BY:
+        got["by"] = raw["by"]
+    return got
 
 
 def picture_words(picture: Optional[dict]) -> str:
@@ -21206,14 +21269,21 @@ def share_words(part: int, whole: int) -> str:
 def remote_connection_words(facts: dict, base: Optional[dict] = None) -> str:
     """Keys › Connection, while this side controls a computer: the way and
     its round trip; their screen as it is sent (its size and rate, kbit/s
-    at its last check); of its pieces known of since the session began
-    (`base`: the numbers then), the share asked for again."""
+    at its last check; 22.1, BW35: while the way's limit holds it back,
+    the ceiling it holds it at, and which); of its pieces known of since
+    the session began (`base`: the numbers then), the share asked for
+    again."""
     parts = [way_words(facts["path"], facts["rtt"])]
     picture = facts["picture"]
     if picture:
         parts += [tr("{width}x{height}, {fps} a second", width=picture["w"],
                      height=picture["h"], fps=picture["f"]),
                   tr("{kbps} kbit/s", kbps=picture["kbps"])]
+        if picture.get("by"):
+            parts.append(tr("held at {kbps} kbit/s by the relay's limit"
+                            if picture["by"] == "relay" else
+                            "held at {kbps} kbit/s over the message link",
+                            kbps=picture["top"]))
     base = base or {}
     pieces = facts["pieces"] - base.get("pieces", 0)
     if pieces > 0:
@@ -21240,6 +21310,9 @@ class SessionAccount:
         # whether "no picture" was.
         self.first: Optional[float] = None
         self.first_said = self.waited = False
+        # 22.1 (BW35): the ways (SCREEN_HELD_BY's) whose limit was said to
+        # hold the picture back: each is said once a session
+        self.held: set = set()
         # The way and the screen's ceiling as last said, and when.
         self.way, self.ceiling = facts["path"], self._ceiling(facts)
         self.way_at = self.ceiling_at = now - REMOTE_ACCOUNT_EVERY
@@ -21274,6 +21347,9 @@ class SessionAccount:
             self.way, self.way_at = facts["path"], now
             lines.append(tr("The way changed: {way}", way=way_words(
                 facts["path"], facts["rtt"])))
+        held = (facts["picture"] or {}).get("by")          # 22.1 (BW35)
+        if held and held not in self.held:
+            lines.append(self._held_line(now, held, facts))
         ceiling = self._ceiling(facts)
         if self.ceiling is None:
             self.ceiling = ceiling             # first told: not a move
@@ -21289,6 +21365,28 @@ class SessionAccount:
         self._tally(now, facts)
         self.lines += [(time.time(), line) for line in lines]
         return lines
+
+    def _held_line(self, now: float, held: str, facts: dict) -> str:
+        """22.1 (BW35, the owner: a limit reached is said quietly): the
+        way's limit holds the picture back (`held`, its "by"), said once a
+        session for each way: the ceiling it holds it at, and for the
+        relay its limits for each sender as this side's call began with
+        them (none said where the relay states no kbit/s: a relay before
+        13.2 states packets alone). It says the ceiling: a line of it
+        comes REMOTE_ACCOUNT_EVERY after."""
+        self.held.add(held)
+        kbps = facts["picture"]["top"]
+        self.ceiling, self.ceiling_at = kbps, now
+        if held == "ws":
+            return tr("The picture is held at {kbps} kbit/s: this call goes "
+                      "over the message link", kbps=kbps)
+        if facts["relay_kbps"]:
+            return tr("The picture is held at {kbps} kbit/s by the relay's "
+                      "limit ({limit} kbit/s and {pps} packets a second for "
+                      "each sender)", kbps=kbps, limit=facts["relay_kbps"],
+                      pps=facts["relay_pps"])
+        return tr("The picture is held at {kbps} kbit/s by the relay's limit",
+                  kbps=kbps)
 
     def _first_line(self, now: float, facts: dict) -> str:
         """The first picture: how long after control began it went out
@@ -24793,49 +24891,70 @@ class ApiClient:
         return self._get("/api/events/sync", {}, headers)
 
     # ---- v9: capabilities and media blobs ------------------------------------
-    def features(self) -> dict:
+    def features(self, fresh: bool = False) -> dict:
         """The relay's advertised features, from /api/health.
 
         A v8 relay advertises none, which is how the app knows to say "this
         relay cannot carry photos or voice notes yet" instead of failing an
-        upload. Cached for the session; `refresh` is for the settings screen.
-        """
-        if getattr(self, "_features", None) is None:
+        upload. Cached for the session.
+
+        22.1 (BW35): `fresh` asks again, at a call's beginning, so that a
+        limit changed on the relay (call_kbps, call_pps) is used from its
+        next call. One try (FEATURES_FRESH_WAIT), where the relay was last
+        reached (the transport is not probed again for it); a relay that
+        does not answer in that time, or errs, leaves the answer it gave
+        before in use. Asked before any answer, it is the first read, as
+        without it."""
+        known = getattr(self, "_features", None)
+        if fresh and known is not None:
+            try:
+                self._features = self._features_of(self._handle(requests.get(
+                    f"{ENDPOINT.base}/api/health", timeout=FEATURES_FRESH_WAIT,
+                    headers={"User-Agent": USER_AGENT})))
+            except (requests.RequestException, self.ApiError, ValueError,
+                    TypeError):            # no answer in time, or not one
+                return known                         # as it said before
+        elif known is None:
             try:
                 data = self._get("/api/health", {})
             except (requests.RequestException, self.ApiError):
                 return {}                    # unknown; ask again next time
-            feats = data.get("features") if isinstance(data, dict) else None
-            self._features = {
-                "blobs": isinstance(feats, list) and "blobs" in feats,
-                "blob_max": int(data.get("blob_max") or MAX_MEDIA_BYTES)
-                if isinstance(data, dict) else MAX_MEDIA_BYTES,
-                "blob_ttl": int(data.get("blob_ttl") or 0)
-                if isinstance(data, dict) else 0,
-                # v10: voice calls (a UDP port for their sound).
-                "calls": isinstance(feats, list) and "calls" in feats,
-                "call_udp": int(data.get("call_udp") or 0)
-                if isinstance(data, dict) else 0,
-                # 16.1 (relay 13.1): a group's call (rooms), and how many
-                # packets a second a call may send through the relay.
-                "rooms": isinstance(feats, list) and "rooms" in feats,
-                "call_pps": _int(data.get("call_pps"), 1, 100000) or 0
-                if isinstance(data, dict) else 0,
-                # 17.0 (relay 13.2): pictures in rooms in three sizes, and
-                # what a call (1-to-1, a room's member) may send a second.
-                "simulcast": isinstance(feats, list) and "simulcast" in feats,
-                **{key: _int(data.get(key), 1, 10 ** 7) or 0
-                   if isinstance(data, dict) else 0
-                   for key in ("call_kbps", "room_pps", "room_kbps")},
-                # v14 (relay 12.2): a group message in one request, and
-                # reports.
-                "send_many": isinstance(feats, list) and "send_many" in feats,
-                "reports": isinstance(feats, list) and "reports" in feats,
-                "version": str(data.get("version", "")) if isinstance(
-                    data, dict) else "",
-                # 16.2 (relay 13.0): a newer app, said once (UPDATENOTE).
-                "app_latest": app_latest_of(data, ENDPOINT.base)}
+            self._features = self._features_of(data)
         return self._features
+
+    @staticmethod
+    def _features_of(data) -> dict:
+        """What /api/health's answer says the relay can do (features)."""
+        feats = data.get("features") if isinstance(data, dict) else None
+        return {
+            "blobs": isinstance(feats, list) and "blobs" in feats,
+            "blob_max": int(data.get("blob_max") or MAX_MEDIA_BYTES)
+            if isinstance(data, dict) else MAX_MEDIA_BYTES,
+            "blob_ttl": int(data.get("blob_ttl") or 0)
+            if isinstance(data, dict) else 0,
+            # v10: voice calls (a UDP port for their sound).
+            "calls": isinstance(feats, list) and "calls" in feats,
+            "call_udp": int(data.get("call_udp") or 0)
+            if isinstance(data, dict) else 0,
+            # 16.1 (relay 13.1): a group's call (rooms), and how many
+            # packets a second a call may send through the relay.
+            "rooms": isinstance(feats, list) and "rooms" in feats,
+            "call_pps": _int(data.get("call_pps"), 1, 100000) or 0
+            if isinstance(data, dict) else 0,
+            # 17.0 (relay 13.2): pictures in rooms in three sizes, and
+            # what a call (1-to-1, a room's member) may send a second.
+            "simulcast": isinstance(feats, list) and "simulcast" in feats,
+            **{key: _int(data.get(key), 1, 10 ** 7) or 0
+               if isinstance(data, dict) else 0
+               for key in ("call_kbps", "room_pps", "room_kbps")},
+            # v14 (relay 12.2): a group message in one request, and
+            # reports.
+            "send_many": isinstance(feats, list) and "send_many" in feats,
+            "reports": isinstance(feats, list) and "reports" in feats,
+            "version": str(data.get("version", "")) if isinstance(
+                data, dict) else "",
+            # 16.2 (relay 13.0): a newer app, said once (UPDATENOTE).
+            "app_latest": app_latest_of(data, ENDPOINT.base)}
 
     def call_ticket(self) -> dict:
         """A short-lived pass for the relay's call port: {'ticket', 'udp',
@@ -49614,7 +49733,11 @@ class RemoteControlMixin:
         those sent again (asked again there), parity sent (rebuilt there),
         key frames asked for (of this computer here, by this side there),
         the screen's bytes sent (here). And how their pieces came, whether
-        lost ones are asked for again, their screen's last state word."""
+        lost ones are asked for again, their screen's last state word.
+        22.1 (BW35): the way whose limit holds the picture back is its
+        "by" (here: from this engine's account, _screen_picture; there:
+        as their computer said it), and the relay's limits for each sender
+        are those this side's call began with."""
         engine = call.engine
         got = engine.account() if engine is not None else {}
         facts = {"path": got.get("path", call.path), "rtt": got.get("rtt"),
@@ -49624,7 +49747,9 @@ class RemoteControlMixin:
                  got.get("back", 0), "back": got.get("back", 0),
                  "whole": got.get("whole", 0), "lost": got.get("lost", 0),
                  "repairs": got.get("repairs", False),
-                 "loss": got.get("their_loss", 0.0)}
+                 "loss": got.get("their_loss", 0.0),
+                 "relay_kbps": got.get("relay_kbps", 0),
+                 "relay_pps": got.get("relay_pps", 0)}
         if side == "here":
             video = self.call_video(create=False)
             sender = video.senders.get("s") if video is not None else None
@@ -49652,8 +49777,9 @@ class RemoteControlMixin:
     def _screen_picture(self, got: dict) -> Optional[dict]:
         """This computer's shared screen as it is sent now (`got`: its
         engine's account): the size and rate it is coded at, its codec,
-        its ceiling and the kbit/s sent at the last check; None before its
-        first picture is coded. Told in its state word ("pic"): Keys ›
+        its ceiling and the kbit/s sent at the last check; 22.1 (BW35):
+        while the way's limit holds it back, which way ("by"). None before
+        its first picture is coded. Told in its state word ("pic"): Keys ›
         Connection on the side controlling it."""
         video = self.call_video(create=False)
         coder = video.coders.get("s") if video is not None else None
@@ -49662,9 +49788,12 @@ class RemoteControlMixin:
         if not size or got.get("ceiling") is None or \
                 coder.codec not in VIDEO_CODECS:
             return None
-        return {"w": int(size[0]), "h": int(size[1]), "f": int(size[2]),
-                "c": coder.codec, "top": int(got["ceiling"]),
-                "kbps": round(got.get("sending") or 0)}
+        picture = {"w": int(size[0]), "h": int(size[1]), "f": int(size[2]),
+                   "c": coder.codec, "top": int(got["ceiling"]),
+                   "kbps": round(got.get("sending") or 0)}
+        if got.get("held") in SCREEN_HELD_BY:
+            picture["by"] = got["held"]
+        return picture
 
     def remote_connection(self) -> str:
         """Keys › Connection (remote_connection_words) for the session this
@@ -54415,13 +54544,16 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
             return
         then()
 
-    def _call_relay(self) -> tuple:
+    def _call_relay(self, fresh: bool = False) -> tuple:
         """(the relay's call address, a ticket for it) — or (None, '') when
         the relay offers none: its WebSocket, or a direct way, has to carry
         the call. 17.3: the relay's operator stopped this identity's calls:
         CallRefused, with its words (no call is made, the relay's way or
-        another)."""
-        features = self.api.features() if self.api is not None else {}
+        another). 22.1 (BW35): `fresh`, at a call's beginning (a worker
+        thread's), asks the relay for its limits again first
+        (ApiClient.features), which _new_engine then plans with."""
+        features = self.api.features(fresh=fresh) if self.api is not None \
+            else {}
         if not features.get("calls"):
             return None, ""
         try:
@@ -54441,6 +54573,7 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
 
     def _new_engine(self, call: "Call", role: int, relay, ticket: str,
                     ) -> "CallEngine":
+        # 22.1 (BW35): the relay's limits as just read (_call_relay, fresh)
         features = self.api.features() if self.api is not None else {}
         engine = CallEngine(
             call.id, call.tag_bytes, role, relay, ticket,
@@ -54477,7 +54610,7 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
     def _place_call(self, call: "Call") -> None:
         """Worker thread: the caller's side of setting up."""
         try:
-            relay, ticket = self._call_relay()
+            relay, ticket = self._call_relay(fresh=True)    # 22.1: its limits
         except CallRefused as refused:                         # 17.3
             self.ui_queue.put(("call_engine", call.id, "failed",
                                str(refused)))
@@ -54511,7 +54644,7 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
         18.1 (CALLPRIV): through the relay only until then (the engine is
         made unanswered), and 'ringing' carries no address; 'answer' does."""
         try:
-            relay, ticket = self._call_relay()
+            relay, ticket = self._call_relay(fresh=True)    # 22.1: its limits
         except CallRefused as refused:                         # 17.3
             self._send_call_end(call.peer, call.id, "unavailable")
             self.ui_queue.put(("call_engine", call.id, "failed",
@@ -54781,7 +54914,10 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
     def _renew_call_pass(self, call: "Call") -> None:
         """20.0: a call that hears nothing asks for a new pass to the
         relay's call port ("renew"): fetched off the UI thread, and handed
-        to its engine, which goes on trying to reconnect with it."""
+        to its engine, which goes on trying to reconnect with it. 22.1
+        (BW35): the relay's limits are not asked again here: a running
+        engine keeps those it began with (the relay would have to tell
+        both ends of the call)."""
         engine = call.engine
 
         def work() -> None:

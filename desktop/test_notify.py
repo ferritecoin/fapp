@@ -594,14 +594,24 @@ call.created -= M.CALL_RING_SECONDS + 1
 alice.call = call
 (M.DATA_DIR / ".call_active").write_text("1")
 alice._start_call_watchdog()
+
+
+def told_bob():
+    """A message to bob among those waiting at the relay. Not "the last
+    one is his": the step before (answered after the caller gave up)
+    sends bob's own end from a thread, which on a busy runner landed
+    after alice's and failed the check below (build run 187)."""
+    return any(m["recipient"] == B for m in relay.mail)
+
+
 check("away from the app, an unanswered call still gives up on time",
       wait_for(lambda: getattr(call, "end_sent", False), 4) and
-      wait_for(lambda: relay.mail, 2))
+      wait_for(told_bob, 2))
 # Both come from the watchdog's thread, the end's message by a thread of
 # its own: waited for, not read the moment the message lands (a busy
 # runner's thread paused between them: Devices run 54).
 check("...says so to the other side, and ends the call service",
-      wait_for(lambda: relay.mail and relay.mail[-1]["recipient"] == B and
+      wait_for(lambda: told_bob() and
                not (M.DATA_DIR / ".call_active").exists(), 3))
 relay.mail.clear()
 
