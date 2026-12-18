@@ -8,11 +8,12 @@
 # code read by ZXing from the luminance the scanner hands it), (18.1) back:
 # Android's Back key, pressed here, as the app took it, (21.1)
 # back-activity: a Back no view took (the activity's onBackPressed, given by
-# the self-test), (21.0) location (a GPS fix given
-# here as it waits) and location-service, and (21.1) string-extra (a
-# string put on an Intent reads back as one) and live-notice (the
-# location service's notice says with whom and until when; its Stop ends
-# the service).
+# the self-test), (22.1.1) back-page: Back pressed here once more, on a
+# page with nothing over it (one step back, the app still in front), (21.0)
+# location (a GPS fix given here as it waits) and location-service, and
+# (21.1) string-extra (a string put on an Intent reads back as one) and
+# live-notice (the location service's notice says with whom and until
+# when; its Stop ends the service).
 #
 #   tools/devices/android_check.sh APP_DEBUG.apk OUT_DIR
 #
@@ -165,10 +166,10 @@ if [ -n "$verdict" ]; then
   done
 fi
 # 21.1: a Back that no view takes (no view has the focus once the keyboard
-# has gone) goes to the activity's own onBackPressed, which closed the app
-# from whatever page (the owner's "Back exits all the way out"). After
-# "back", the self-test opens a second sheet and gives that handler a Back
-# itself; this waits for what it says (back-activity).
+# has gone) goes to the activity's own onBackPressed, where SDL, asked to
+# hand Back over, would drop it; the build gives it to the app as the key.
+# After "back", the self-test opens a second sheet and gives that handler
+# a Back itself; this waits for what it says (back-activity).
 after_other=""
 if timeout 30 "$ADB" logcat -d -s python:I 2>/dev/null \
      | grep -q 'FEXT-SELFTEST back PASS'; then
@@ -178,6 +179,30 @@ if timeout 30 "$ADB" logcat -d -s python:I 2>/dev/null \
     sleep 1
   done
   after_other="$(front)"
+fi
+# 22.1.1: Back on a page with nothing over it, as most presses are (the
+# two before each find a sheet, which takes Back first). After
+# "back-activity PASS" the self-test closes its sheets and opens Settings;
+# Back, pressed here, must take the app one page back, the app still in
+# front (back-page). Until 22.1.1 such a Back left the app (main.py:
+# FextApp.close_settings): a build that leaves gives no verdict, or
+# another app in front.
+after_page=""; in_front=""
+if timeout 30 "$ADB" logcat -d -s python:I 2>/dev/null \
+     | grep -q 'FEXT-SELFTEST back-activity PASS'; then
+  sleep 2
+  in_front="$(front)"
+  if echo "$in_front" | grep -qiE "$NOT_RESPONDING"; then
+    press_wait
+    in_front="$(front)"
+  fi
+  "$ADB" shell input keyevent KEYCODE_BACK || true
+  for _ in $(seq 30); do               # the self-test waits for the key
+    timeout 30 "$ADB" logcat -d -s python:I 2>/dev/null \
+      | grep -q 'FEXT-SELFTEST back-page ' && break
+    sleep 1
+  done
+  after_page="$(front)"
 fi
 timeout 60 "$ADB" logcat -d > "$OUT/logcat.txt" 2>&1
 grep -o 'FEXT-SELFTEST .*' "$OUT/logcat.txt" | tr -d '\r' > "$OUT/selftest.txt"
@@ -199,6 +224,26 @@ if grep -q 'FEXT-SELFTEST back PASS' "$OUT/selftest.txt" && \
    ! grep -q 'FEXT-SELFTEST back-activity ' "$OUT/selftest.txt"; then
   echo "::error::a Back no view took (the activity's onBackPressed) did not reach the app; in front after it:"
   echo "$after_other"; failed=1
+fi
+if grep -q 'FEXT-SELFTEST back-activity PASS' "$OUT/selftest.txt"; then
+  if ! grep -q 'FEXT-SELFTEST back-page ' "$OUT/selftest.txt"; then
+    # The dialog, there before the key or come up since, took it.
+    if echo "$in_front$after_page" | grep -qiE "$NOT_RESPONDING"; then
+      echo "::warning::Back on Settings could not be tried: the emulator's own \"not responding\" dialog stayed in front of the app (this runner is too slow for its system UI); run the job again"
+    else
+      echo "::error::Back on a page with nothing over it (Settings) gave no verdict (the app left, or the key did not reach it)"
+      failed=1
+    fi
+  elif ! echo "$after_page" | grep -q "$PKG"; then
+    echo "::error::Back on a page with nothing over it (Settings) left the app"
+    failed=1
+  elif grep -q 'FEXT-SELFTEST back-page PASS' "$OUT/selftest.txt"; then
+    in_front=""                        # passed: nothing to show
+  fi
+  if [ -n "$in_front" ]; then
+    echo "in front before that Back:"; echo "$in_front"
+    echo "and after it:"; echo "$after_page"
+  fi
 fi
 "$ADB" shell ps 2>/dev/null | grep -q "$PKG" || {
   echo "::error::the app is no longer running"; failed=1; }

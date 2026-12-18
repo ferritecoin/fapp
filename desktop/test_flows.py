@@ -2494,10 +2494,10 @@ def away_row(app):
 
 def away_switch(app):
     """Settings › Away's switch, flipped as a tap does."""
-    app.open_settings()
+    app.open_settings_page()
     next(w for w in app.settings_screen.away_card.walk(restrict=True)
          if isinstance(w, M.ToggleSwitch)).flip()
-    app.close_settings()
+    app.close_settings_page()
 
 
 def away_sheet(app):
@@ -2516,7 +2516,7 @@ check("Settings › Away turns it on, and the chat list says that it is on",
       M.away_since() > 0 and away_row(ivy) is not None)
 away_row(ivy).dispatch("on_release")
 check("...a tap on that opens Settings", ivy.manager.current == "settings")
-ivy.close_settings()
+ivy.close_settings_page()
 
 usual = M.tr(M.AWAY_DEFAULT)
 env = written(jon, I, "Hello Ivy")
@@ -2542,7 +2542,7 @@ check("...and one after four hours does",
       written(jon, I, "Hello again") is not None
       and len(autos(ivy, J)) == 2 == len(autos(jon, I)))
 
-ivy.open_settings()
+ivy.open_settings_page()
 was = M.away_since()
 away_sheet(ivy)._save()
 check("the words, saved as they were, change nothing",
@@ -2556,7 +2556,7 @@ check("new words are kept, and every chat is due them",
       and "Back on Monday." in [
           w.hint.text for w in ivy.settings_screen.away_card.children
           if isinstance(w, M.ListRow) and w.hint])
-ivy.close_settings()
+ivy.close_settings_page()
 check("...the next message gets them",
       written(jon, I, "And now?") is not None
       and autos(jon, I)[-1] == ("in", "Back on Monday."), autos(jon, I))

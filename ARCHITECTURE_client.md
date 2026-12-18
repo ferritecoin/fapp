@@ -1017,8 +1017,24 @@ outbox waits.
   keyboard takes Back first, to hide itself; a Back that then finds a
   field still focused is not spent on the field (18.1,
   `_back_past_a_field`). 21.1: a Back no view takes reaches the
-  activity's `onBackPressed`, which closed the app; the build makes SDL's
-  hand it to the app as the key (`tools/p4a_hook.py`, `BACK_TO_APP`).
+  activity's `onBackPressed`, where SDL would drop it; the build makes
+  SDL's hand it to the app as the key (`tools/p4a_hook.py`,
+  `BACK_TO_APP`).
+- **Kivy's names (22.1.1).** `FextApp` is a `kivy.app.App`, and Kivy
+  calls some of an App's methods itself. Once started (`App.run()`),
+  Kivy hears the window's keys before the app's handler does, and calls
+  `open_settings()` on F1 and `close_settings()` on Esc and Android's
+  Back: the hooks of its own settings panel. Until 22.1.1 the Settings
+  page's two functions had those names, so every Back went to the chat
+  list from any page, and `_step_back`, finding the outermost page, left
+  the app. The page's are `open_settings_page` and `close_settings_page`;
+  Kivy's two answer False (no panel). A sheet takes Back before Kivy
+  hears it, and the suites built the app with `build()` alone: neither
+  the emulators' Back over a sheet nor a suite met the fault.
+  `desktop/smoke_desktop.py` now starts the app as `App.run()` does
+  (`_run_prepare`), presses Back on each page, and lists the names
+  `FextApp` shares with Kivy's `App`: a new one fails it until it is
+  added there knowingly.
 - **Themes**: `THEMES` holds each palette's colour tokens (light and
   dark); `THEME_SETS` holds the looks (palettes, faces, corners).
   `desktop/test_design.py` measures every pair's contrast. The app
@@ -1094,7 +1110,11 @@ outbox waits.
   video message recorded, then opened by Android's own reader and
   player, the sync service's notification as Android holds it, and
   Android's Back key, pressed by the check (`adb`) on a sheet the
-  self-test leaves open ("done" is said by the UI thread once it is);
+  self-test leaves open ("done" is said by the UI thread once it is),
+  then given to the activity's own handler (21.1, `back-activity`), then
+  pressed again on the Settings page with nothing over it (22.1.1,
+  `back-page`: one page back, said a second later, when an app that left
+  is paused and silent, and the app must still be in front);
   on Android 5, where calls are off, a call's checks are skipped. A
   check runs on a thread of Python's, as a call's engine does, so the
   app's own Java classes are found on the UI thread first (§10). The

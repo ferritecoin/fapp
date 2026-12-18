@@ -2030,8 +2030,14 @@ check("20.0: bob's computer said how many keys it knows",
              len(M.REMOTE_KEYS), 4), alice.call.rc_state)
 start = len(bob_done())
 alice.remote_keys(("ctrl", "slash"))
-check("Ctrl+/ reaches it", settle(lambda: ("key", "slash", True) in
-                                  bob_done()[start:], 4), bob_done()[start:])
+# 22.1: the whole chord, its keys up too, before the next step counts from
+# here: build run 191 (public, 15 Dec) read this chord's late key-ups as the
+# next step's, a slash that step had not sent
+check("Ctrl+/ reaches it, each key down and then up",
+      settle(lambda: bob_done()[start:start + 4] == [
+          ("key", "ctrl", True), ("key", "slash", True),
+          ("key", "slash", False), ("key", "ctrl", False)], 4),
+      bob_done()[start:])
 alice.call.rc_state = dict(alice.call.rc_state, k=M.REMOTE_KEYS_19)
 start = len(bob_done())
 alice.remote_keys(("ctrl", "slash"))

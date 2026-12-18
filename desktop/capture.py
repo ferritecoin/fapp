@@ -496,6 +496,13 @@ M.ApiClient.features = lambda self: setattr(
 M.SplashOverlay.HOLD = 1.2
 M.system_reduces_motion = lambda: True       # no animation in the pictures
 app = M.FextApp()
+# 22.1.1 gave the Settings page's two functions names of their own (until
+# then they had Kivy's: main.py, FextApp.close_settings). A version from
+# before it, captured from a worktree, has them under the old names.
+open_settings_page = getattr(app, "open_settings_page", None) or \
+    app.open_settings
+close_settings_page = getattr(app, "close_settings_page", None) or \
+    app.close_settings
 PROBLEMS = []
 
 
@@ -2148,15 +2155,15 @@ def away_on():
 def away_settings():
     """...and a tap on that: Settings, at its Away section."""
     if hasattr(M, "away_since"):
-        app.open_settings(away=True)
+        open_settings_page(away=True)
     else:
-        app.open_settings()
+        open_settings_page()
 
 
 def away_chat():
     """noor's chat: which of its messages are automatic replies."""
     close_sheets()
-    app.close_settings()
+    close_settings_page()
     app.open_conversation(AWAY["noor"])
 
 
@@ -2330,7 +2337,7 @@ STEPS = [
     (ask_mobile_data, 0.8, "mobile_data"),
     (close_sheets, 0.3, None),
     (app.go_back_to_chats, 0.4, None),
-    (app.open_settings, 0.8, "settings"),
+    (open_settings_page, 0.8, "settings"),
     (lambda: scroll_settings_to("Link previews"), 0.5, "settings_privacy"),
     (lambda: scroll_settings_to("Ask before using mobile data"), 0.5,
      "settings_downloads"),
@@ -2362,7 +2369,7 @@ STEPS = [
     (close_sheets, 0.3, None),
     (call_aside, 1.0, "call_aside"),
     (call_aside_end, 0.4, None),
-    (app.open_settings, 0.8, None),
+    (open_settings_page, 0.8, None),
     (lambda: scroll_settings_to("App lock"), 0.5, "settings_lock"),
     (lock_sheet, 0.8, "app_lock"),
     (lock_screen, 0.8, "locked"),
@@ -2376,7 +2383,7 @@ STEPS = [
     (lambda: M.AppLockOffer(app).open() if hasattr(M, "AppLockOffer")
      else None, 0.8, "app_lock_offer"),
     (close_sheets, 0.3, None),
-    (app.open_settings, 0.8, None),
+    (open_settings_page, 0.8, None),
     (lambda: scroll_settings_to("Clipboard that forgets"), 0.5,
      "settings_experimental"),
     # 17.0
@@ -2385,7 +2392,7 @@ STEPS = [
     (video_call_end, 0.6, None),
     (call_recording, 1.0, "call_recording"),
     (call_close, 0.3, None),
-    (app.open_settings, 0.8, None),
+    (open_settings_page, 0.8, None),
     (lambda: scroll_settings_to("Video quality"), 0.5, "settings_calls"),
     (video_quality, 0.8, "video_quality"),
     (close_sheets, 0.3, None),
@@ -2404,7 +2411,7 @@ STEPS = [
     (video_call_end, 0.6, None),
     (lambda: call_conference("focus", face=True), 1.0, "call_focus_face"),
     (call_close, 0.3, None),
-    (app.open_settings, 0.8, None),
+    (open_settings_page, 0.8, None),
     (lambda: scroll_settings_to("Their face while they present"), 0.5,
      "settings_present"),
     # 17.2
@@ -2429,7 +2436,7 @@ STEPS = [
     (chat_scheduled, 1.0, "chat_scheduled"),
     (plan_card, 1.0, "plan_card"),
     (quiet, 0.1, None),
-    (app.open_settings, 0.8, None),
+    (open_settings_page, 0.8, None),
     (lambda: scroll_settings_to("Recordings in backups"), 0.5,
      "settings_recordings_backup"),
     (call_lobby_video, 0.8, "call_lobby_video"),
@@ -2507,10 +2514,10 @@ STEPS = [
     (lambda: scroll_middle(app.conversation_screen.scroll), 0.5,
      "chat_middle"),
     (app.go_back_to_chats, 0.4, None),
-    (app.open_settings, 0.8, None),
+    (open_settings_page, 0.8, None),
     (lambda: scroll_settings_to("Fade the edges of lists"), 0.5,
      "settings_fade"),
-    (app.close_settings, 0.4, None),
+    (close_settings_page, 0.4, None),
     # 18.2
     (lambda: app.open_conversation(group), 1.0, None),
     (lambda: message_menu("in"), 0.6, "message_menu"),
@@ -2582,9 +2589,9 @@ STEPS = [
     (select_text, 1.0, "select_text"),
     (close_sheets, 0.3, None),
     (app.go_back_to_chats, 0.4, None),
-    (app.open_settings, 0.8, None),
+    (open_settings_page, 0.8, None),
     (lambda: scroll_settings_to("Hold to select"), 0.5, "settings_hold"),
-    (app.close_settings, 0.4, None),
+    (close_settings_page, 0.4, None),
     (poll_sheet, 1.0, "poll_sheet"),
     (poll_chat, 1.2, "chat_poll"),
     (location_sheet, 1.0, "location_sheet"),

@@ -22,13 +22,13 @@ same key (see [Release signing](#release-signing)).
 
 Every push to the default branch is tested and built, and each new version is
 published to a GitHub Release, whose files never change afterwards. Open the
-**Releases** page (or the **`v22.1.0`** tag) and take:
+**Releases** page (or the **`v22.1.1`** tag) and take:
 
 | Asset | For |
 | --- | --- |
-| `Ferritext-22.1.0.apk` | Android 5.0+ — sideload it via *Install unknown apps*, or `adb install -r`. Calls need Android 6 or later |
-| `Ferritext-22.1.0-windows.exe` | Windows 10 and 11 (64-bit) — the same app in one file, with nothing to install. Windows may say that it does not know the publisher: choose *More info*, then *Run anyway*. |
-| `Ferritext-22.1.0-desktop.py` | Windows / macOS / Linux — one file with its fonts and icons inside. Run it with Python 3.11+ after `pip install kivy requests websocket-client cryptography qrcode pillow`. |
+| `Ferritext-22.1.1.apk` | Android 5.0+ — sideload it via *Install unknown apps*, or `adb install -r`. Calls need Android 6 or later |
+| `Ferritext-22.1.1-windows.exe` | Windows 10 and 11 (64-bit) — the same app in one file, with nothing to install. Windows may say that it does not know the publisher: choose *More info*, then *Run anyway*. |
+| `Ferritext-22.1.1-desktop.py` | Windows / macOS / Linux — one file with its fonts and icons inside. Run it with Python 3.11+ after `pip install kivy requests websocket-client cryptography qrcode pillow`. |
 
 Each Actions run keeps them for a week too: the APK and the desktop file as
 the **`ferritext-release`** artifact, the executable as
@@ -57,12 +57,52 @@ QR code of the page's address, and the steps to install the app and keep
 it running.
 
 ```bash
-python3 tools/download_page.py Ferritext-22.1.0.apk site/ \
+python3 tools/download_page.py Ferritext-22.1.1.apk site/ \
     --url https://your.host/ferritext/        # then serve site/ there
 ```
 
 Relay 12.2.1 and later can serve the page too, at `/download/` on the
 relay's own address: whoever can reach the relay can reach it.
+
+## What's in 22.1.1
+
+Back on a phone goes one step back. Nothing that is sent or stored
+changes: it works with relay 13.7 and 13.8, and with 22.1.0 and earlier,
+as 22.1.0 does.
+
+**Moving around**
+
+- **Back goes back one page.** On a phone, Back on any page (a chat, its
+  info page, Settings, a profile) went to the chat list and then out of
+  the app, to the home screen; only a sheet or a menu closed as it
+  should. The cause was a name. Kivy, the toolkit the app is drawn with,
+  listens for Back and Esc itself, to close a settings panel of its own,
+  and does so by calling the app's `close_settings`. Ferritext's Settings
+  page had a function of that very name, which goes back to the chat
+  list: every Back went there first, from any page, and the app's own
+  step back, finding the chat list, then left for the home screen. The
+  page's functions have names of their own now, and Kivy's two answer
+  that there is no panel. 20.0 and 21.1 changed how Android hands Back to
+  the app, which was not what was wrong.
+- **Esc on a computer goes back one page too.** From a chat's info page
+  or a profile it went to the chat list, for the same reason, and F1
+  opened Settings and closed it again at once. F1 now does nothing.
+
+**How it was checked**
+
+- No test could see the fault: the suites built the app without Kivy's
+  own start-up, which is where Kivy begins to listen, and the emulators
+  pressed Back over a sheet, which takes it first. The launch test
+  (`desktop/smoke_desktop.py`) now starts the app as a real start does
+  and presses Back on each page: one step each time, and out of the app
+  from the chat list only. With the old names put back, 9 of its
+  31 checks fail.
+- The emulators (Android 5, 11, 14 and 16) press Back once more, on
+  the Settings page with nothing over it: one step back, and the app
+  still in front (`back-page`).
+- The launch test also lists the names the app's class shares with
+  Kivy's: the five it means to (build, start, stop, pause, resume) and
+  Kivy's two settings hooks, and no other.
 
 ## What's in 22.1.0
 
@@ -2149,7 +2189,7 @@ python desktop\e2e_remote.py desktop\dist\Ferritext.exe   # ...with a built exec
 | `test_composer.py` | Real mouse clicks reaching the message field and its keys, hidden parts never swallowing a touch, the composer's two states, recording through a capture command into WAV (held, locked, paused, and paused by a call that begins, never sent by itself), photos from a camera, icons drawn smooth |
 | `test_bundle.py` | The single-file desktop release: built, verified, run from an empty folder (fonts and icons unpacked, checked, reused, repaired); the download page |
 | `test_service.py` | Both services started from `main.py` as Android starts them, app ⇄ service hand-over, the manifest hook |
-| `smoke_desktop.py` | Launch, branding and loading screen through the real `App.run()` path |
+| `smoke_desktop.py` | A fresh install started as `App.run()` starts it (Kivy's own start-up with it): launch, branding, loading screen, the first-run dialog; Back and Esc one step from each page, and out of the app from the chat list only (22.1.1); the names the app's class shares with Kivy's |
 | `smoke_chat.py` | Bottom-anchored short chats, scrolling, text selection and copy |
 | `test_navigation.py` | Pages in layers, a page changed again before the last change has settled (18.1: back, then the same chat at once, left an empty page), a long chat opening at once, the menu, back one step at a time, search and jumping into history, tap to react, holding chats (mute, pin, archive, unread, block, delete) |
 | `test_pictures.py` | Making a picture (crop, size limit, nothing of the original file kept), refusing bad ones, versions, who is sent one and when, asking for a lost one, group pictures from the admin only, blocking, discs following a new picture, the framing sheet |

@@ -1428,7 +1428,7 @@ for name, value in saved.items():
     setattr(M, name, value)
 
 # The screens around it.
-alice.open_settings()
+alice.open_settings_page()
 tick(0.5)
 sheet = M.BackupSheet(alice)
 sheet.open()
@@ -1502,7 +1502,7 @@ check("...and where it will not open, that is said and the list is there",
       restore.status.text)
 M.IS_WINDOWS, M.windows_open_dialog = False, real_dialog
 restore.dismiss(animation=False)
-alice.close_settings()
+alice.close_settings_page()
 tick(0.3)
 
 print("\nA newer app, as the relay names it (16.2, UPDATENOTE)")
@@ -1538,7 +1538,7 @@ alice.tell_update()
 alice._set_status = _status
 check("said once on the chat list's line, however often it is asked",
       said == ["Ferritext 99.0.0 is out: Settings › About"], said)
-alice.open_settings()
+alice.open_settings_page()
 tick(0.4)
 about = M.AboutSheet(alice)
 about.open()
@@ -1551,7 +1551,7 @@ check("...and Settings › About keeps saying it, its link first",
       and lines[first + 1] == "Get it: https://r.example/dl/" and
       first < lines.index(f"Version {M.APP_VERSION}"), lines[:6])
 about.dismiss(animation=False)
-alice.close_settings()
+alice.close_settings_page()
 alice.api._features = had
 tick(0.3)
 
@@ -1577,7 +1577,7 @@ check("said once a day, on the chat list's line",
 M.save_pref("backup_last", None)
 check("...and with no backup ever made, said as such",
       M.backup_due() == -1)
-alice.open_settings()
+alice.open_settings_page()
 tick(0.4)
 remind = next((w for w in alice.settings_screen.walk()
                if isinstance(w, M.Segmented) and
@@ -1586,7 +1586,7 @@ if remind is not None:
     remind.choose("30")
 check("Settings › Backup offers it: never, every day, week or month",
       remind is not None and M.backup_reminder_days() == 30)
-alice.close_settings()
+alice.close_settings_page()
 M.save_pref("backup_every", 0)
 tick(0.3)
 
@@ -1611,7 +1611,7 @@ _say = M.Toast.say
 M.Toast.say = staticmethod(lambda text, *_a, **_k: toasts.append(text))
 alice.on_start()
 tick(0.3)
-alice.open_settings()
+alice.open_settings_page()
 alice._set_status("New message from someone", M.T.accent)
 check("on, the app opens locked, and nothing is said over the lock",
       alice.locked and toasts == [])
@@ -1744,7 +1744,7 @@ check("...on: this device's calls go through the relay only",
 if switch is not None:
     switch.flip()
 check("...and off again", switch is not None and not M.calls_hidden())
-alice.close_settings()
+alice.close_settings_page()
 tick(0.3)
 
 print("\nTLS on the relay's own port (v12)")

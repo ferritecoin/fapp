@@ -579,7 +579,7 @@ pump(0.5)
 check("let go early: it goes away again", not drawer.is_open)
 
 print("\nSwipe back from a page")
-app.open_settings()
+app.open_settings_page()
 pump(0.5)
 px, py = centre(app.settings_screen)
 swipe(px - dp(120), py, dp(300))

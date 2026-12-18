@@ -311,7 +311,7 @@ tick(0.4)
 check("back closes it", not drawer.is_open and drawer.parent is None)
 
 print("\nBack, one level at a time")
-alice.open_settings()
+alice.open_settings_page()
 tick(0.3)
 
 
@@ -453,23 +453,39 @@ close()
 tick(0.6)
 # 21.1: on a phone, then a Back that no view took: the self-test gives the
 # activity's own onBackPressed one, which BACK_TO_APP hands to the app as
-# the key (here: the key, as that patched handler sends it).
+# the key (here: the key, as that patched handler sends it). 22.1.1: then
+# Settings with nothing over it, in the app the self-test finds running
+# (App.get_running_app(): bob, the last made), and a third Back.
 said.clear()
-real_activity = M._back_to_activity
+real_activity, real_sdk = M._back_to_activity, list(M._SDK)
 M._back_to_activity = lambda: M.Window.dispatch("on_keyboard", 27, 41, None,
                                                 [])
-M.IS_ANDROID = True
+bob_before = bob.manager.current
+# A phone's Settings, which the self-test opens, reads Android's level;
+# from 8.0 it asks Android more, which a computer cannot answer.
+M.IS_ANDROID, M._SDK[:] = True, [21]                 # Android 5.0
 try:
     M._selftest_back(lambda *words: said.append(words))
     tick(0.5)
     back_key()
     tick(2.0)
+    bob_opened = bob.manager.current
+    back_key()
+    wait_for(lambda: len(said) == 3)    # said a second after the step
 finally:
     M.IS_ANDROID, M._back_to_activity = False, real_activity
+    M._SDK[:] = real_sdk
 check("21.1: on a phone, then a second sheet, and a Back given to the "
-      "activity itself (back-activity) closes it too, not the app",
-      [w[:2] for w in said] == [("back", "PASS"), ("back-activity", "PASS")]
+      "activity itself (back-activity) closes it too, not the app; 22.1.1: "
+      "then Settings, and a third Back (back-page)",
+      [w[:2] for w in said] == [("back", "PASS"), ("back-activity", "PASS"),
+                                ("back-page", "PASS")]
       and not any(isinstance(w, M.Sheet) for w in M.Window.children), said)
+check("...Settings was the running app's (bob's), and that Back took it one "
+      "page back, to the chat list it was on",
+      M.App.get_running_app() is bob and bob_opened == "settings" and
+      bob.manager.current == bob_before == "chats",
+      (bob_before, bob_opened, bob.manager.current))
 
 print("\nSearch")
 alice.open_search()
@@ -1371,7 +1387,7 @@ tick(0.2)
 check("a message for another chat while one is open: the list repaints at "
       "once (not left stale)", not getattr(alice, "_list_stale", False) and
       chats._rows[B][1] is not before)
-alice.open_settings()
+alice.open_settings_page()
 settled()
 check("Settings opens on the right, the list stays",
       alice.manager.current == "settings" and
@@ -1403,7 +1419,7 @@ alice.go_back_to_chats()
 window_at(400, 720)
 
 print("\nA theme changed in Settings (last: it builds every screen again)")
-alice.open_settings()
+alice.open_settings_page()
 tick(0.3)
 was = M.APPEARANCE.mode
 start = row_of("theme").glyph.state

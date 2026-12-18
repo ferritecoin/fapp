@@ -1762,12 +1762,11 @@ def one_touch_per_finger(config, environ) -> None:
 
 if kivy_platform == "android":
     one_touch_per_finger(Config, os.environ)
-    # 20.0 (the owner: "Tapping back button should navigate out one menu
-    # rather than exit the app altogether"): Back is this app's alone.
-    # Left to SDL's activity, a Back press it does not hand over as a key
-    # ends the activity (SDL: trapped, "to handle the key press ...
-    # reliably"). The app steps back itself (_on_keyboard), and leaves for
-    # the home screen from its outermost page (android_move_to_back).
+    # 20.0: Back is this app's alone. SDL hands it over as a key (Kivy 2.3
+    # asks SDL for the same itself); the app steps back (_on_keyboard) and
+    # leaves for the home screen from its outermost page only
+    # (android_move_to_back). What made every Back leave the app, until
+    # 22.1.1, was elsewhere (FextApp.close_settings).
     os.environ.setdefault("SDL_ANDROID_TRAP_BACK_BUTTON", "1")
 # ...and Kivy never closes the app on Back or Esc by itself, as it does
 # when no handler took the key (one that failed, or was not bound yet).
@@ -2596,7 +2595,7 @@ REQUIRE_TLS = _os.environ.get("FEXT_REQUIRE_TLS", "") not in ("", "0", "false")
 
 APP_NAME = "Ferritext"
 #: Must equal `version` in buildozer.spec — CI refuses to build if not.
-APP_VERSION = "22.1.0"
+APP_VERSION = "22.1.1"
 
 # The identity/QR payload keeps carrying the ORIGINAL tag. It is wire data
 # that older clients already produce and consume, so renaming the app must
@@ -17591,9 +17590,12 @@ def _selftest_back(say: Callable[..., str], wait: float = 5.0,
     21.1: then a second sheet, before "back" is said, and a Back given
     to the activity's own handler ("back-activity"): where a press finds
     no view to take it (no view has the focus once the keyboard has
-    gone), Android hands it to onBackPressed, which closed the app from
-    whatever page (the owner's phone). p4a_hook.py's BACK_TO_APP gives it
-    to the app as a Back key instead."""
+    gone), Android hands it to onBackPressed, where SDL, asked to hand
+    Back over, would drop it. p4a_hook.py's BACK_TO_APP gives it to the
+    app as the Back key: it must arrive, and close the sheet.
+
+    22.1.1: once "back-activity" has passed, a Back on a page with
+    nothing over it (_selftest_back_page, "back-page")."""
     sheet = Sheet("Back")
     sheet.add(InfoLabel("The self-test is done. Back closes this."))
 
@@ -17609,6 +17611,8 @@ def _selftest_back(say: Callable[..., str], wait: float = 5.0,
                 _selftest_back(say, wait, "back-activity")
             say(check, "PASS" if key == 27 and closed else "FAIL", f"key "
                 f"{key}, the sheet {'closed' if closed else 'still open'}")
+            if check == "back-activity" and key == 27 and closed:
+                _selftest_back_page(say, wait)      # said after this one
             return False                   # said once: no more looks
 
         Clock.schedule_interval(look, 0.2)
@@ -17630,6 +17634,58 @@ def _back_to_activity() -> None:
         _jni()[0]("org.kivy.android.PythonActivity").mActivity \
             .onBackPressed()
     press()
+
+
+def _selftest_back_page(say: Callable[..., str], wait: float = 5.0) -> None:
+    """22.1.1: Back on a page with nothing over it, as most of a thumb's
+    presses are; the stages before never try one (a sheet takes Back
+    before anything else hears it). Settings is opened, every sheet
+    closed for the check (on the emulators, the first start's, opened
+    again after), and the real Back the emulators' check presses must
+    take the app one page back, to the chat list. Until 22.1.1 such a
+    Back left the app (FextApp.close_settings). The verdict comes a
+    second after the step, when an app that left is paused and silent:
+    a build that still leaves says no verdict. The emulators' check
+    fails on that, and on what is in front."""
+    app = App.get_running_app()
+
+    def restore() -> None:
+        if not app.keys.has_identity:      # as _post_build leaves it
+            NewIdentityModal(app, first_run=True).open()
+
+    def pressed(_window, key, *_args) -> bool:
+        Window.unbind(on_keyboard=pressed)
+        before, until = app.manager.current, time.monotonic() + wait
+
+        def verdict(_dt) -> None:
+            now = app.manager.current
+            ok = key == 27 and before == "settings" and now == "chats"
+            say("back-page", "PASS" if ok else "FAIL",
+                f"key {key}, the page {before}, then {now}")
+            restore()
+
+        def look(_dt) -> Optional[bool]:
+            if app.manager.current != "chats" and time.monotonic() < until:
+                return None                # looked for again
+            # A second on, an app that left is paused: it says nothing.
+            Clock.schedule_once(verdict, 1.0)
+            return False                   # no more looks
+
+        Clock.schedule_interval(look, 0.2)
+        return False                       # the app's own handlers, next
+
+    try:
+        for view in [w for w in Window.children
+                     if isinstance(w, ModalView)]:
+            view.dismiss(force=True, animation=False)
+        app.open_settings_page()
+    except Exception as exc:
+        say("back-page", "FAIL", repr(exc))
+        restore()
+        return
+    # No limit of its own on the wait, as the first stage has none: a
+    # slow emulator's Back comes when it comes (Devices run 75).
+    Window.bind(on_keyboard=pressed)        # bound last, so heard first
 
 
 def _selftest_call_audio(say: Callable[..., str]) -> list:
@@ -34903,7 +34959,7 @@ class IdentitySheet(Sheet):
 
     def _settings(self) -> None:
         self.dismiss()
-        self.app.open_settings()
+        self.app.open_settings_page()
 
 
 ProfileMenuModal = IdentitySheet            # pre-9.1 name
@@ -35182,7 +35238,7 @@ class NavDrawer(FloatLayout):
                     keys.address))))
             col.add_widget(Rule())
         col.add_widget(DrawerRow("sliders", tr("Settings"),
-                                 lambda: self.close(app.open_settings)))
+                                 lambda: self.close(app.open_settings_page)))
         col.add_widget(DrawerRow("info", tr("About"),
                                  lambda: self.close(lambda: AboutSheet(
                                      app).open())))
@@ -38812,9 +38868,9 @@ class ConferenceScreen(ModalView):
     def settings(self) -> None:
         """Settings, the call aside (a group's) and going on."""
         self.set_aside()
-        open_settings = getattr(self.app, "open_settings", None)
-        if open_settings is not None:
-            open_settings()
+        open_settings_page = getattr(self.app, "open_settings_page", None)
+        if open_settings_page is not None:
+            open_settings_page()
 
     def show_recording(self) -> None:
         """A red mark while anyone records the call (F13)."""
@@ -40119,7 +40175,8 @@ class ChatsScreen(SwipeGestures, Screen):
             shown = [notes] + pinned + [c for c in live if not c.get("pinned")]
             if away_since():            # 18.1: so it is not left on unseen
                 items.append(self._head(
-                    "away", None, 0, lambda: self.app.open_settings(away=True),
+                    "away", None, 0,
+                    lambda: self.app.open_settings_page(away=True),
                     icon="reply", title=tr("Away replies are on")))
             if requests:
                 items.append(self._head(
@@ -47202,7 +47259,7 @@ class SettingsScreen(PageScreen):
 
     def __init__(self, app: "FextApp", **kw):
         super().__init__(app, "settings", tr("Settings"),
-                         lambda: app.close_settings(), **kw)
+                         lambda: app.close_settings_page(), **kw)
 
     def show(self) -> None:
         self.body.clear_widgets()
@@ -47929,7 +47986,7 @@ class SettingsModal:
         self.app = app
 
     def open(self) -> None:
-        self.app.open_settings()
+        self.app.open_settings_page()
 
 
 class SplashOverlay(FloatLayout):
@@ -50739,7 +50796,7 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
             back = getattr(self, "_settings_from", "chats")
             if back not in self.manager.screen_names or back == "settings":
                 back = "chats"
-            return back, self.close_settings
+            return back, self.close_settings_page
         if current == "profile":
             back = getattr(self, "_profile_from", "chats")
             if back not in self.manager.screen_names or back == "profile":
@@ -51168,7 +51225,7 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
             self.close_profile()
             return True
         if current == "settings":
-            self.close_settings()
+            self.close_settings_page()
             return True
         if current == "new_group":
             self.go_back_to_chats()
@@ -55221,7 +55278,7 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
     def _call_settings(self) -> None:
         """Settings, the call aside and going on."""
         self.hide_call()
-        self.open_settings()
+        self.open_settings_page()
 
     # ---- a call while in one (17.2, CALLWAIT), or another identity's ----------
     def _wait_call(self, sender: str, sig: dict,
@@ -56624,7 +56681,7 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
         self._set_status(done, COL_TEXT_DIM)
         return True
 
-    def open_settings(self, away: bool = False) -> None:
+    def open_settings_page(self, away: bool = False) -> None:
         """Settings; with `away` (18.1), scrolled to its Away section."""
         self._settings_from = self.manager.current
         self.settings_screen.show()
@@ -56633,7 +56690,7 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
             self.settings_screen.scroll.scroll_to(
                 self.settings_screen.away_card, padding=24, animate=False)
 
-    def close_settings(self) -> None:
+    def close_settings_page(self) -> None:
         back = getattr(self, "_settings_from", "chats")
         if back not in self.manager.screen_names or back == "settings":
             back = "chats"
@@ -56641,6 +56698,20 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
         if back == "chats":
             self.refresh_sidebar()
             self.chats_screen.refresh_header()
+
+    # ---- Kivy's own settings panel: this app has none -----------------------
+    # kivy.app.App hears the window's keys itself, and before _on_keyboard
+    # does (it binds its handler after build()): F1 calls open_settings(),
+    # Esc and Android's Back call close_settings(). Until 22.1.1 the Settings
+    # page's own two functions had those names: every Back first "closed
+    # Settings" (to the chat list, from any page), and _step_back, finding
+    # the outermost page, then left the app (the owner's phones, 20.0 to
+    # 22.1.0). The page's are open_settings_page and close_settings_page.
+    def open_settings(self, *_a) -> bool:
+        return False
+
+    def close_settings(self, *_a) -> bool:
+        return False
 
     def open_compose(self) -> None:
         if self.store is not None and self.keys.username:

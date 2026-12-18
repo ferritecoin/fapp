@@ -246,7 +246,7 @@ check("(20.0) SDL's Java in the build is given the keyboard's backspace "
 back_body = java_once.split("public void onBackPressed() {", 1)[-1]
 check("(21.1) ...and Back that SDL did not take as a key (another source "
       "than a keyboard's) goes to the app as the Back key, before "
-      "Android's own Back, which closed the app; once",
+      "SDL's own handling, which would drop it; once",
       java_once.count("fextNotYet") == 1 and
       back_body.index("onNativeKeyDown(android.view.KeyEvent.KEYCODE_BACK)")
       < back_body.index("trapBack") and

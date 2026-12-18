@@ -43,10 +43,12 @@ option for either of these.
 
 * 21.1: a Back no view takes (BACK_TO_APP). SDL hands the app the keys
   its views take; a Back that finds no view with the focus goes on to
-  Android, whose onBackPressed (SDL's, then Android's own) closed the app
-  from whatever page: the owner's "Back exits all the way out". It now
-  goes to the app as the Back key, and the app decides (main.py,
-  _step_back: a step back; on the outermost page, home).
+  the activity's onBackPressed, where SDL, asked to hand Back over
+  (main.py: SDL_ANDROID_TRAP_BACK_BUTTON), would drop it. It goes to the
+  app as the Back key instead, and the app decides (main.py, _step_back:
+  a step back; on the outermost page, home). The owner's "Back exits all
+  the way out" was not this: it was found in 22.1.1, elsewhere (main.py,
+  FextApp.close_settings).
 """
 import re
 from pathlib import Path
@@ -169,8 +171,8 @@ def keep_backspace(java: str) -> str:
 BACK_AT = re.compile(r"public void onBackPressed\(\)\s*\{\n")
 BACK_TO_APP = """\
         // Ferritext (tools/p4a_hook.py): a Back no view took goes to the
-        // app as the key all the same, and the app decides; Android's own
-        // closed the app from whatever page.
+        // app as the key all the same, and the app decides; SDL, asked
+        // to hand Back over, would drop it.
         try {
             onNativeKeyDown(android.view.KeyEvent.KEYCODE_BACK);
             onNativeKeyUp(android.view.KeyEvent.KEYCODE_BACK);
@@ -188,7 +190,7 @@ def back_to_app(java: str) -> str:
             "void onNativeKeyDown(int" not in java:
         raise RuntimeError("p4a_hook: SDL's onBackPressed is not as expected "
                            "(another SDL?) — a Back no view takes would "
-                           "close the app; see BACK_TO_APP")
+                           "do nothing; see BACK_TO_APP")
     print("p4a_hook: a Back no view takes reaches the app")
     return BACK_AT.sub(lambda m: m.group(0) + BACK_TO_APP, java, count=1)
 

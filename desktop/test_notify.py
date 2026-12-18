@@ -620,11 +620,11 @@ print("\n20.0: Settings says what this device lacks, and has no dead "
 
 
 def settings_row(app, title):
-    app.open_settings()
+    app.open_settings_page()
     tick(0.3)
     row = next((w for w in app.settings_screen.body.walk()
                 if isinstance(w, M.ListRow) and w.title.text == title), None)
-    app.close_settings()
+    app.close_settings_page()
     return row
 
 
@@ -669,7 +669,7 @@ alice.call = None
 
 
 def guide_row():
-    alice.open_settings()
+    alice.open_settings_page()
     tick(0.3)
     return next((w for w in alice.settings_screen.body.walk()
                  if isinstance(w, M.ListRow) and w.icon == "battery"), None)
