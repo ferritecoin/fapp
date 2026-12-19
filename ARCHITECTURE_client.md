@@ -99,6 +99,7 @@ suites rely on.
 | Layer | Its parts |
 | --- | --- |
 | Crypto core | secp256k1, Base58Check, RFC 6979 signatures, ECDH; ML-KEM-768 (post-quantum, pure Python) |
+| Chain core (23.0) | Ferritecoin: amounts in whole satoshi, addresses, transactions, the legacy signature hash, signing with the identity's own signer (the key is never passed), a post made and read (`clean_post`, `post_kind`), the rules by what a node can do (`chain_rules`). Pure functions on the crypto core alone: `desktop/test_chain.py` fails if the section names anything of the messenger, so it can leave one day as a wallet's core |
 | Configuration | `APP_VERSION`, feature bits (`FEATURES`), limits |
 | Languages | `tr`, `trn`, `N_`; `pick_language`; `date_text` |
 | Design system | `THEMES`, `THEME_SETS`, text size, motion, fonts, script faces, line breaking, right-to-left order |
@@ -106,11 +107,11 @@ suites rely on.
 | `MessageFlowLog` | The audit trail of every message's ticks (`fext.flow` log) |
 | Platform glue | Android through pyjnius; desktop fallbacks; notifications; file dialogs |
 | Calls | Codecs (Opus, ADPCM, video through PyAV or Android's codecs), `CallKeys`, the jitter buffer, `CallEngine`; `CallSession` (the state every call screen draws); `RoomCall`, `RoomEngine` (group calls) |
-| Identity and network | `IdentityManager`, `CryptoEngine`, `ApiClient` |
+| Identity and network | `IdentityManager`, `CryptoEngine`, `ApiClient`; the two ways to the chain (23.0): `ChainSource`, answered by `RelayChain` (the relay's routes) or `NodeChain` (a Ferrite Core the person runs), and `make_chain_source` |
 | Storage | `LocalStore` |
 | Sync | `SyncWorker`: the WebSocket, polling, receiving, controls |
 | Widget kit | `Btn`, `ListRow`, `ToggleSwitch`, `Segmented`, `Sheet`, `MenuSheet`, `PageScreen`, … |
-| Screens | the chat list, the conversation, info pages, settings, call screens |
+| Screens | the chat list, the conversation, info pages, settings, call screens; the wallet and the global chat (23.0, read only) |
 | `MessagingMixin` | The send paths, shared by the app and the background service |
 | `FextApp` | The Kivy application: navigation, actions, the UI queue |
 | `HeadlessApp` | The Android background service |
@@ -879,7 +880,10 @@ folder), opened by `LocalStore`. Its main tables: `contacts`, `messages`
 (every kind, with `ext` holding the x-block's kept fields), `groups`,
 `group_sends`, `reactions`, `reactions_more`, `chat_flags` (drafts,
 timers), `pictures`, `held` (a blocked sender's frames), `call_chat`,
-`pins` (19.0) and `tombstones`.
+`pins` (19.0), `tombstones`, and the chain's (23.0): `chain_tx` (this
+device's own payments and posts, the raw bytes while one waits),
+`chain_posts` (the global chat's page last read, one source's at a time)
+and `chain_state` (that page's cursor, the person's own mutes).
 
 - **Migrations** are additive only (`LocalStore._MIGRATIONS`): a column
   is added if it is missing, decided by inspection, and every column has a
@@ -888,7 +892,8 @@ timers), `pictures`, `held` (a blocked sender's frames), `call_chat`,
   tables of links for anyone, `join_links`, `join_asks`, `join_asked`; 13
   in 18.1: `contacts.away_at`, when a chat last got an away reply; 14 in
   19.0: `pins`, a chat's pinned messages, an unpin kept so an older pin
-  cannot win over it).
+  cannot win over it; 15 in 20.0: `contacts.away_text`; 16 in 23.0: the
+  chain's three tables).
 - An older release opens a newer database and ignores what it does not
   know; `desktop/test_core.py` checks both ways against the previous
   release's real code.
@@ -922,6 +927,7 @@ Requests are signed with the identity's key over the relay's time
 | `POST /api/blobs`, `GET /api/blobs/<id>` | Sealed media |
 | `GET /api/calls/ticket`; `POST /api/calls/rooms`, `/api/calls/rooms/<step>` | A call's ticket for the relay's UDP port; rooms (make, join, view, chat, watch, …) |
 | `POST /api/prefs/ticks`, `POST /api/reports` | Per-contact receipts; reporting someone to the operator |
+| `GET /api/chain/status`, `coins`, `tx`, `posts`; `POST /api/chain/send` | 23.0 (relay 14.0): the chain through the relay's own Ferrite Core (`RelayChain`), signed with the context `chain` (a send with `chain.send.<the body's hash>`). Every answer is checked; a coin's amount is read from its own previous transaction, which must hash to its id (`check_coin`), so the relay can hide a coin but never change one. An older relay answers 404, one without a node 503 `no_node` |
 
 **The relay is not trusted (19.0.1, `desktop/test_security.py`).** It
 carries every message and call and answers the directory, so the app
@@ -933,6 +939,28 @@ replaced by one that is not its address's (`LocalStore.upsert_contact`);
 a call's signals are signed, its keys travel inside them, and a remote
 session's offer is bound to a computer and a time (§10). What the relay
 can still do is drop or delay, and see who talks to whom and when.
+
+**One's own node (23.0).** On a computer the person can choose their own
+Ferrite Core instead of the relay (prefs `chain`): `NodeChain` speaks
+JSON-RPC 1.0 to it, signing in with the node's cookie (read at each
+connection) or a user whose password the device's keystore keeps
+(`save_node_password`), asks only the calls of `NODE_CALLS` (one batch for
+`status`), and checks every answer. Its `coins` are the coin set's (one
+`scantxoutset`) and the waiting ones: the outputs of the node's waiting
+transactions that pay the address (`getrawmempool`, then
+`getrawtransaction` for each one not read before, kept by its id while it
+waits), at height 0; `gettxout` then leaves out a coin a waiting
+transaction spends. A node that does not answer is never
+swapped for the relay: the pages say so and offer the server, which the
+person chooses or not (`FextApp.use_chain_server`). Settings › Ferritecoin
+sets it: the node's folder, or its address, user and password (kept by
+the keystore; where there is none, typed each run and kept in memory,
+`ChainKeeper.password`); *Copy the lines* gives what a node on another
+computer needs in its `ferrite.conf` (`node_conf_lines`: `rpcauth` made as
+Ferrite Core's `rpcauth.py` makes it, from a fresh password the keystore
+keeps; `rpcwhitelist` with `NODE_CALLS`; `rpcallowip`, `rpcbind`). A
+phone reads from the relay only in 23.0. `desktop/node_check.py` is the
+owner's check of a real node with the app's own chain code.
 
 A feature the relay does not list is not used, so the app works with older
 relays. The operator can warn an identity (a notice the app shows once)
@@ -995,6 +1023,27 @@ outbox waits.
   photo, and every member where its rules say `"pin"`
   (`group_may_pin`; `GroupRightsSheet`'s Pin messages). `PinBar` under
   the chat's head walks back through them; `PinsSheet` lists them.
+- **The chain's pages (23.0, read only).** The menu's *Wallet*
+  (`WalletScreen`): the identity's balance (in blocks, and waiting) in FEC
+  as `sat_to_fec` writes it, the source's state in a line, and Receive (the
+  address in full and selectable, *Copy link* to `ferrite:<address>`, its
+  code drawn as the profile's are, `PageScreen._qr`). *Global chat*
+  (`GlobalChatScreen`, a menu row while Settings › Ferritecoin has it on,
+  after its words are read): a page of posts (`PostRow`: the text from
+  `clean_post`, folded after `POST_FOLD`; a token's card; "Hidden by this
+  server"), the waiting ones first, *Older* for the next page, the payer's
+  name where the directory knows the address (a contact's, else
+  `ApiClient.lookup`, checked); the person's mutes (`chain_state`) and
+  *Show raw* in its menu (`GlobalChatMenu`); the last page kept in
+  `chain_posts`, so it opens at once. `ChainKeeper` (the app's `chain`)
+  holds the source the person chose (`make_chain_source`, made again on a
+  change and with each identity), runs each call on a worker thread, one
+  of a kind at a time, drops an answer from a source since let go, and asks
+  again every `CHAIN_REFRESH` seconds while either page is in front. A
+  source's English never reaches a screen: its errors are said by kind
+  (`chain_trouble`), the rules by name (`CHAIN_RULE_WORDS`), the node's
+  Test report through `TEST_WORDS`. No page builds, signs or sends a
+  transaction in 23.0.
 - **An error in a screen (18.2).** `CrashNet`, a Kivy `ExceptionHandler`
   put up in `FextApp.build`, logs it, says so once and carries on; a
   second within ten seconds closes the sheets and shows the chat list;
@@ -1167,6 +1216,10 @@ Every suite runs headless (`xvfb-run`) against a given `main.py`:
 | `e2e_remote.py` | 20.0: a remote session with real programs: the away computer is `main.py` or a built executable, the relay a stand-in, the target a window that writes down what it is given. Pointer, buttons, wheel, drag, typing, shortcuts, a crash, a restart from afar |
 | `e2e_link.py`, `netsim.py` | 22.0: remote sessions over poor links: each device behind a home link of its own (`netsim.py`: rate, queue, delay, loss), a stand-in relay that keeps the call limits; pieces sent again and rebuilt, a slow upload's first picture, asks that are never answered |
 | `test_security.py` | Attacks on this client, each expected refused: a relay acting as the server, someone acting as someone else, crossing into another computer or identity, a power cut (19.0.1) |
+| `test_chain_source.py` | 23.0: `NodeChain` against a JSON-RPC server answering Ferrite Core's recorded shapes (sign-in by user and by cookie, a batch, 401, 403, no connection, no index, refusals in plain words, malformed answers of each call, a pruned node, the waiting coins from the node's own list, the Test); `RelayChain` against a stub of `ApiClient` (the routes' errors, coins that do not match their bytes); schema 16; a node's folder and `ferrite.conf`; the person's choice of source |
+| `test_chain_e2e.py` | 23.0: the chain core and `NodeChain` against `desktop/fake_node.py`, end to end: an identity's coins (in blocks, a coinbase, waiting), a payment and a post built and signed with the identity's own signer, taken by the stand-in's own verifier, mined and read back (the post through the OP_RETURN index); a damaged transaction, a double spend and a coinbase spent early refused in plain words; the Test |
+| `test_wallet.py` | 23.0: the wallet, the global chat and Settings › Ferritecoin in the app started as `App.run()` starts it, against `desktop/fake_node.py` through `NodeChain` and a stub relay through `RelayChain`: the balance (a coin in a block, a coinbase, one waiting), Receive, the posts (text, a token's card, a hidden one, a mute and its undo, *Show raw*, *Older*, a link), the source's errors in words, Back one page from each page, the settings kept and the node's password never in `prefs.json`, a phone's Settings |
+| `test_chain.py` | 23.0: the chain core against Ferrite Core's own vectors (`desktop/vectors/`: every signature hash case, the P2PKH spends of `tx_valid.json`, Base58) and BIP 173's; payments and posts checked input by input by a P2PKH check of its own; sizes, fees, dust, a coinbase's 100 blocks; a post's cleaning and kind |
 | `test_videomsg.py` | Video messages: the MP4 written and read in plain Python, files that are not what they say, the recorder against stand-ins for a phone, the bubble and the sheet; with PyAV, recorded, opened by FFmpeg and played |
 | `test_design.py`, `test_composer.py`, `test_navigation.py`, `test_touch.py`, `test_gestures.py` | Themes, contrast, phrases; the composer; navigation; touch |
 | `test_backup.py`, `test_privacy.py`, `test_notify.py`, `test_pictures.py`, `test_service.py`, `test_bundle.py` | Backups, privacy, notifications, pictures, the Android service, the desktop bundle |
@@ -1178,7 +1231,15 @@ app's own work; `desktop/bench_picture.py` (22.0) what one picture of a
 shared screen costs each side. `desktop/playthrough.py` (18.2) walks through the app by
 the touches a finger makes and times each step from the finger lifting
 to the frame that answers it: the app's "feel", compared between
-versions, and a test of whole flows that CI runs.
+versions, and a test of whole flows that CI runs; from 23.0 it opens the
+Wallet and the global chat too, reading the chain from the stand-in node
+(as one's own node, found by its folder) or, with `--chain server`, from
+the relay's routes answered in the walk.
+`desktop/node_check.py` (23.0) is the owner's check of a real Ferrite
+Core with the app's own chain code: on regtest every call, coins mined to
+a fresh key, a payment and a post made, sent, mined and read back; on
+mainnet the calls that read and, asked, one payment to self. It saves the
+answers' shapes for the stand-in node.
 
 ## 17. Releases
 
@@ -1239,6 +1300,8 @@ the fact.
 | change a computer's file choosers | `ImageChooserModal`, `ImportChooserModal`; Windows' own: `windows_chooses`, `windows_open_dialog` |
 | add a label that shows markup | say `markup=True` and pass what people wrote through `escape_markup`; `desktop/test_design.py` draws the hostile cases |
 | change away replies | `MessagingMixin.away_reply` (who gets one, how often), `away_since`, `away_words`; Settings' `away_card`; the chat list's reminder in `ChatsScreen` |
+| change the wallet's page or the global chat (23.0) | `WalletScreen`, `wallet_state_words`; `GlobalChatScreen`, `PostRow`, `GlobalChatMenu`, `ChainMutesSheet`, `POST_FOLD`, `POST_PAGE`; how often they ask: `CHAIN_REFRESH`, `ChainKeeper.watch`; what a source's failure is called: `chain_trouble`, `CHAIN_RULE_WORDS` |
+| change Settings › Ferritecoin (23.0) | `SettingsScreen._ferritecoin`, `_node_rows`, `_copy_node_lines`; the sheets `NodeFolderSheet`, `NodeAddressSheet`, `NodeTestSheet` (`test_row_words`), `NodeLinesSheet` (`node_conf_lines`), `GlobalChatWordsSheet`; the prefs: `save_chain_settings`, `chain_settings` |
 | add a screen or a dialog | subclass `PageScreen` / `Sheet` |
 | add a colour | `THEMES`, both sides; `desktop/test_design.py` |
 | add a phrase | `tr(...)` in the code, then `tools/phrases.py --missing` and `--merge` |

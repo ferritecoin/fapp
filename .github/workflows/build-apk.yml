@@ -154,6 +154,13 @@ jobs:
           # 19.0.1: attacks on this client (a relay acting as the server,
           # someone acting as someone else), each expected refused.
           xvfb-run -a python desktop/test_security.py main.py
+          # 23.0: the chain core against Ferrite Core's own vectors (no
+          # window: it imports main.py as the phone's service does).
+          python desktop/test_chain.py main.py
+          python desktop/test_chain_source.py main.py $OLD
+          # 23.0: the wallet, the global chat and Settings › Ferritecoin in
+          # the app as it starts, against the stand-in node and a stub relay.
+          xvfb-run -a python desktop/test_wallet.py main.py
           xvfb-run -a python desktop/test_conference.py main.py
           xvfb-run -a python desktop/test_notify.py main.py
           xvfb-run -a python desktop/test_gestures.py main.py
@@ -166,6 +173,13 @@ jobs:
           # Python 3.11 runs them; then with PyAV, recorded and played.
           xvfb-run -a python desktop/test_videomsg.py main.py
           python desktop/test_backup.py main.py
+          # 23.0: the stand-in for Ferrite Core that the chain's checks run
+          # against, checked on its own first.
+          python desktop/test_fake_node.py main.py
+          # 23.0: the app's chain core and NodeChain against the stand-in, end
+          # to end: a payment and a post signed by the identity, taken by the
+          # stand-in's own verifier, mined and read back.
+          python desktop/test_chain_e2e.py main.py
           xvfb-run -a python3.13 desktop/test_video.py main.py
           xvfb-run -a python3.13 desktop/test_videomsg.py main.py
           # 20.0: a remote session end to end, the program itself as the

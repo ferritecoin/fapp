@@ -26,12 +26,15 @@ SUITES = ("test_service", "test_core", "test_flows", "test_design",
           "test_navigation", "test_pictures", "test_calls", "test_remote",
           "test_security", "test_conference", "test_notify",
           "test_gestures", "test_touch", "test_privacy", "test_screen",
-          "test_backup", "test_video", "test_videomsg", "playthrough",
+          "test_backup", "test_fake_node", "test_chain_e2e", "test_wallet",
+          "test_video", "test_videomsg",
+          "playthrough",
           "e2e_remote", "e2e_link",
           # 21.0: last, for on GitHub's Windows it locks the screen.
           "test_winservice")
 #: Suites that open no window (as build-apk.yml runs them).
-NO_WINDOW = {"test_service", "test_backup", "test_winservice"}
+NO_WINDOW = {"test_service", "test_backup", "test_fake_node", "test_chain_e2e",
+             "test_winservice"}
 PASSED = re.compile(r"(\d+)/(\d+) passed")
 #: Under a failed suite's line, the log lines before its first few failed
 #: checks too: the job's log is all a run leaves where its files cannot be

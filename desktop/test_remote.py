@@ -3024,6 +3024,9 @@ elif sys.platform == "win32":
         "spec = importlib.util.spec_from_file_location('fext_curtain', "
         "sys.argv[1])\n"
         "M = importlib.util.module_from_spec(spec)\n"
+        # Registered before it runs, as every loader of main.py here does:
+        # 23.0's dataclasses look their module up in sys.modules.
+        "sys.modules['fext_curtain'] = M\n"
         "spec.loader.exec_module(M)\n"
         "cover = M.RemoteCurtain('In use from afar by a check')\n"
         "cover.up()\n"

@@ -110,6 +110,9 @@ print("\nHeartbeats")
 importlib.reload  # (real heartbeat functions, not the scripted one)
 spec2 = importlib.util.spec_from_file_location("main2", MAIN)
 M2 = importlib.util.module_from_spec(spec2)
+# Registered as the first import is: a dataclass reads its module there
+# (23.0's chain core has some), as Python's own import does it.
+sys.modules["main2"] = M2
 spec2.loader.exec_module(M2)
 check("no heartbeat means not alive", not M2.heartbeat_fresh("app"))
 M2.write_heartbeat("app")

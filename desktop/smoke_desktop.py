@@ -10,6 +10,9 @@ it survive initial launch".
 
 22.1.1: then Back, as a started app hears it (Kivy's own handler first):
 one page back each time, and out of the app only from the chat list.
+23.0: on a phone, Back over the first-run dialog leaves for the home screen
+too, the dialog kept; over a chat, Back over a sheet that must be answered
+does nothing.
 """
 import os, sys, tempfile, time, traceback
 
@@ -187,11 +190,19 @@ def tick(seconds=0.4):
         time.sleep(0.01)
 
 
-def press(key=27, scancode=41):
+def press(key=27, scancode=41, phone=False):
     """A key as Kivy's window loop delivers it (window_sdl2.py): on_key_down
-    first, and on_keyboard only when nothing took that. Back is Esc's 27."""
-    if not mod.Window.dispatch("on_key_down", key, scancode, None, []):
-        mod.Window.dispatch("on_keyboard", key, scancode, None, [])
+    first, and on_keyboard only when nothing took that. Back is Esc's 27.
+    23.0, `phone`: heard with the module made a phone, as
+    test_navigation.py makes one (Android 5.0), until the key is handled."""
+    was = mod.IS_ANDROID, list(mod._SDK)
+    if phone:
+        mod.IS_ANDROID, mod._SDK[:] = True, [21]
+    try:
+        if not mod.Window.dispatch("on_key_down", key, scancode, None, []):
+            mod.Window.dispatch("on_keyboard", key, scancode, None, [])
+    finally:
+        mod.IS_ANDROID, mod._SDK[:] = was
     tick(0.5)
 
 
@@ -226,6 +237,19 @@ if state["error"] is None:
               "must be answered), the chat list beneath, the app not left",
               welcome_open() and app.manager.current == "chats" and not left,
               f"{sheets()}, {app.manager.current}, left the app: {bool(left)}")
+        # 23.0 (WELCOMEBACK38): a phone's Back there leaves for the home
+        # screen, as it does from the chat list with nothing over it; the
+        # dialog is kept for the return. (A computer's Esc, above: nothing.)
+        left.clear()
+        press(phone=True)
+        check("...on a phone, Back there leaves for the home screen, once, "
+              "as from the chat list; the dialog stays open for the return, "
+              "the chat list beneath (23.0)",
+              left == [1] and welcome_open() and
+              app.manager.current == "chats" and
+              len(sheets()) == 1 and not mod.IS_ANDROID,
+              f"left {len(left)} times, {sheets()}, {app.manager.current}")
+        left.clear()                    # the next check counts from none
         # The emulators' own check of it, in their state: a fresh install,
         # and Settings as a phone shows it (a computer's asks for the
         # identity's address: its Remote access row).
@@ -284,6 +308,26 @@ if state["error"] is None:
         back_from("a chat", lambda: app.open_conversation(peer), "chats")
         back_from("a chat's info page", chat_info, "conversation")
         back_from("...then the chat", lambda: None, "chats")
+        # 23.0: over any page but the outermost, a sheet that must be
+        # answered keeps a phone's Back in the app, and the page beneath
+        # as it is: the sheet that asks a name again (the relay has
+        # forgotten it) over a chat.
+        app.open_conversation(peer)
+        tick(0.4)
+        mod.RegisterModal(app).open()
+        tick(0.4)
+        left.clear()
+        press(phone=True)
+        check("a sheet that must be answered, over a chat: on a phone Back "
+              "neither leaves the app nor takes the chat away beneath it; "
+              "the sheet stays open (23.0)",
+              not left and app.manager.current == "conversation" and
+              [type(w) for w in sheets()] == [mod.RegisterModal],
+              f"left {len(left)} times, {sheets()}, {app.manager.current}")
+        for sheet in sheets():
+            sheet.dismiss(animation=False)
+        app.go_back_to_chats()
+        tick(0.4)
         app.open_drawer()
         tick(0.6)
         opened = app.drawer is not None and app.drawer.is_open

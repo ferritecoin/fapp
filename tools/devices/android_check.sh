@@ -13,7 +13,9 @@
 # location (a GPS fix given here as it waits) and location-service, and
 # (21.1) string-extra (a string put on an Intent reads back as one) and
 # live-notice (the location service's notice says with whom and until
-# when; its Stop ends the service).
+# when; its Stop ends the service), and (23.0) chain-sign (a fixed payment
+# built and signed on the phone's own Python, by both signers, is the
+# transaction a computer makes: SELFTEST_CHAIN_TXID in main.py).
 #
 #   tools/devices/android_check.sh APP_DEBUG.apk OUT_DIR
 #
@@ -85,6 +87,18 @@ press_wait() {
 # The runner's free disk, in MB. Run 8, API 21: it filled a minute after
 # the app started, and every step after that hung.
 free_mb() { df -m --output=avail / | tail -1 | tr -d ' '; }
+# 23.0 (LEFTEARLY): an app that leaves before its verdict has ended its
+# Python first (python-for-android says "Python for android ended."), and
+# a crash dump at its exit can fill the lines kept for why (Devices run
+# 75, API 34: the app left 17 s after its start, and the cause could not
+# be read; the kept files cannot always be fetched). The 40 lines of a
+# log before the first such line, and the line, for the job's log.
+PY_ENDED="Python for android ended\."
+ended() {
+  grep -q "$PY_ENDED" "$1" 2>/dev/null || return 0
+  echo "the log's 40 lines before the app's Python ended ($(basename "$1")):"
+  grep -m 1 -B 40 "$PY_ENDED" "$1" | tr -d '\r' | cut -c1-300
+}
 
 # The app started with its self-test, and its verdict waited for (five
 # minutes at the most, or until the app is gone): sets $verdict.
@@ -131,12 +145,15 @@ selftest
 # emulator's whole system died and started again seconds into the app's
 # start, taking every app with it (DeadSystemException). Either way the
 # self-test starts once more on the settled system; a second departure
-# fails as any would.
+# fails as any would. 23.0 (LEFTEARLY): so does an app whose Python ended
+# (run 75, API 34), the words of a relaunch or not; what came before that
+# end is printed first.
 if [ -z "$verdict" ] && ! "$ADB" shell ps 2>/dev/null | grep -q "$PKG" && \
    timeout 60 "$ADB" logcat -d 2>/dev/null \
-     | grep -qE "$PKG/org\.kivy\.android\.PythonActivity[^}]*\} is relaunching|Relaunching: .*$PKG/|Config changes=80000000|DeadSystemException"; then
+     | grep -qE "$PKG/org\.kivy\.android\.PythonActivity[^}]*\} is relaunching|Relaunching: .*$PKG/|Config changes=80000000|DeadSystemException|$PY_ENDED"; then
   timeout 60 "$ADB" logcat -d > "$OUT/logcat_first.txt" 2>&1
-  echo "::warning::Android recreated the app's activity, or its own system restarted, as the emulator settled, and the app left; its self-test starts once more (logcat_first.txt)"
+  echo "::warning::the app left before its verdict (Android recreated its activity, or its own system restarted, as the emulator settled; or the app's Python ended); its self-test starts once more (logcat_first.txt)"
+  ended "$OUT/logcat_first.txt"
   for _ in $(seq 60); do               # the system back: two minutes at most
     "$ADB" shell pm path "$PKG" 2>/dev/null | grep -q '^package:' && break
     sleep 2
@@ -257,6 +274,7 @@ relaunch|Leaving application|SDL +: (on|native)" "$OUT/logcat.txt" \
     | tail -60 > "$OUT/why.txt"
   [ -s "$OUT/why.txt" ] || tail -40 "$OUT/logcat.txt" > "$OUT/why.txt"
   cat "$OUT/why.txt"                 # none of those: the log's end
+  ended "$OUT/logcat.txt"            # 23.0: and what came before its end
 fi
 # The first of each in this log too: the files are kept only when the
 # account's artifact storage has room.

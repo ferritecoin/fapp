@@ -70,3 +70,11 @@ ZBar, whose libraries you may replace there.
 | [Open Sans](https://github.com/googlefonts/opensans), by The Open Sans Project Authors | Ferrite's text | SIL Open Font License 1.1 |
 | [Noto Sans SC and KR](https://github.com/notofonts/noto-cjk), by Adobe and Google | Chinese, Japanese and Korean, in every theme | SIL Open Font License 1.1 |
 | [Noto Sans](https://github.com/notofonts/notofonts.github.io), and its faces for Arabic, Hebrew, Thaana, Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam, Sinhala, Thai, Lao, Tibetan (Noto Serif), Myanmar, Khmer, Georgian, Armenian and Ethiopic, by The Noto Project Authors | every other script, in every theme | SIL Open Font License 1.1 |
+
+## In the tests
+
+Not part of the app: data its tests read.
+
+| Project | What it is here | Licence |
+|---|---|---|
+| [Ferrite Core](https://github.com/koh-gt/ferrite-core)'s test vectors | `sighash.json`, `tx_valid.json` and `base58_encode_decode.json` in `desktop/vectors/`, copied unchanged: the wallet's signature hash, transactions and Base58 checked against Ferrite Core's own answers (`desktop/test_chain.py`) | MIT (its notice is in `desktop/vectors/README.md`) |

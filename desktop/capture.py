@@ -140,7 +140,15 @@ SCREENS = ("chats", "chats_pressed", "menu", "chat", "call_refused", "chat_info"
            # phone's camera app opens to scan a code
            "remote_trackpad", "remote_waiting", "scan_steps",
            # 22.0: a code scanned inside the app (SCAN31)
-           "scan_inside")
+           "scan_inside",
+           # 23.0: Settings › Ferritecoin (a phone's: the server alone; a
+           # computer's, with --desktop: one's own node), the global chat's
+           # words before it turns on, the Wallet and its Receive, the
+           # global chat (from the server: a token's card, a hidden post),
+           # its menu and Show raw, and the Test of a node (the stand-in)
+           "settings_ferritecoin", "global_chat_words", "wallet",
+           "wallet_receive", "global_chat", "global_chat_menu",
+           "global_chat_raw", "node_test")
 
 parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
 parser.add_argument("client", help="the main.py to capture")
@@ -491,6 +499,70 @@ store.close()
 
 # ---- the app, with the network stubbed out ------------------------------------
 M.FextApp._start_worker = lambda self: setattr(self, "worker", None)
+
+
+# ---- 23.0: the chain, from the server's routes answered here -------------------
+def _chain_answers():
+    """Relay 14.0's chain routes as this run's server answers them: the
+    status, this identity's coins (each with its whole transaction, which
+    the app checks), and a page of posts (alex's, whom the app knows; a
+    token's operation; one the server hides; one waiting)."""
+    mine = M.address_script(me, M.CHAIN_PARAMS["main"])
+    paid = M.tx_bytes(M.Tx(inputs=[M.TxIn("9f" * 32, 3)], outputs=[
+        M.TxOut(1_250_000_000, mine)]))
+    mined = M.tx_bytes(M.Tx(inputs=[M.TxIn("00" * 32, 0xFFFFFFFF,
+                                            b"\x02\x40\x1f")],
+                            outputs=[M.TxOut(5_000_000_000, mine)]))
+    waits = M.tx_bytes(M.Tx(inputs=[M.TxIn("8e" * 32, 1)], outputs=[
+        M.TxOut(40_000_000, mine)]))
+    stamp = int(BASE.timestamp())
+
+    def coin(raw, height):
+        return {"txid": M.tx_id(raw), "vout": 0, "sat": 0, "height": height,
+                "coinbase": False, "script": mine.hex(), "raw": raw.hex()}
+
+    def post(n, words, height, payer="", hidden=False):
+        return {"txid": f"{n:02x}" * 32, "vout": 0, "height": height,
+                "blockhash": "" if not height else "ab" * 32,
+                "time": stamp - 700 * n, "data": "" if hidden else
+                words.encode("utf-8").hex(), "flags": ["utf8"],
+                "paid_by": payer, "hidden": hidden}
+    stranger = M.b58check_encode(36, bytes(range(20)))
+    return {
+        "/api/chain/status": {
+            "network": "main", "height": 8000, "headers": 8000,
+            "synced": True, "pruned": False, "prune_height": 0,
+            "fee_rate": 1, "version": 3030000,
+            "subversion": "/Ferrite:3.3.0/", "protocolversion": 70017,
+            "softforks": ["mwebkernel"],
+            "index": {"state": "running", "synced": True, "tip": 8000}},
+        "/api/chain/coins": {"tip": 8000, "coins": [
+            coin(paid, 7990), coin(mined, 7960), coin(waits, 0)]},
+        "/api/chain/posts": {"next": "c2", "waiting": [
+            post(1, "Anyone walking the ridge path on Saturday?", 0,
+                 stranger)], "posts": [
+            post(2, "The ridge path closes at dusk: start by noon. Map "
+                 "at https://example.org/ridge", 7999, alex),
+            post(3, '{"p":"fec-20","op":"mint","tick":"FEXT","amt":"21"}',
+                 7997, stranger),
+            post(4, "", 7995, stranger, hidden=True),
+            post(5, "Selling garden tools, cheap, ask at the gate", 7990,
+                 stranger)]}}
+
+
+CHAIN_ROUTES = _chain_answers() if hasattr(M, "make_chain_source") else {}
+_real_get = M.ApiClient._get
+
+
+def _chain_get(api, path, params, headers=None):
+    if path in CHAIN_ROUTES:
+        return M.json.loads(M.json.dumps(CHAIN_ROUTES[path]))
+    return _real_get(api, path, params, headers)
+
+
+M.ApiClient._get = _chain_get
+if hasattr(M, "save_chain_settings"):
+    M.save_chain_settings(source="server", global_chat=False)
 M.ApiClient.features = lambda self: setattr(
     self, "_features", {"blobs": True}) or self._features
 M.SplashOverlay.HOLD = 1.2
@@ -1455,6 +1527,92 @@ def scan_inside():
         sheet._scan()
     finally:
         M.IS_ANDROID, M._SDK[:] = False, []
+
+
+# ---- 23.0: Ferritecoin's pages ------------------------------------------------
+NODE = {}
+
+
+def ferritecoin_settings():
+    """Settings at its Ferritecoin section: a phone's (the server alone);
+    with --desktop a computer's, one's own Ferrite Core chosen (its rows:
+    this computer, another, Test, Copy the lines)."""
+    if not hasattr(M, "save_chain_settings"):
+        return
+    if ARGS.desktop:
+        os.environ.pop("FEXT_SHOW_ANDROID_SETTINGS", None)
+        M.save_chain_settings(source="node")
+    open_settings_page()
+    Clock.schedule_once(lambda _dt: scroll_settings_to("Where to read"), 0.3)
+
+
+def global_chat_switch():
+    """Settings again as before, at the global chat's switch."""
+    if ARGS.desktop:
+        os.environ["FEXT_SHOW_ANDROID_SETTINGS"] = "1"
+    if hasattr(M, "save_chain_settings"):
+        M.save_chain_settings(source="server")
+        app.settings_screen.show()
+        Clock.schedule_once(lambda _dt: scroll_settings_to("Global chat"), 0)
+
+
+def global_chat_words():
+    """The global chat's switch tapped: its words first (once the page
+    stands still, so the sheet rises over it alone)."""
+    switch = getattr(app.settings_screen, "chat_switch", None)
+    if switch is not None:
+        switch.dispatch("on_release")
+
+
+def open_wallet():
+    close_sheets()
+    if hasattr(M, "save_chain_settings"):
+        M.save_chain_settings(global_chat=True)
+        app.chain.reset()
+    close_settings_page()
+    if_present(app, "open_wallet")
+
+
+def wallet_receive():
+    """The Wallet scrolled to Receive's code, where the page is taller than
+    the window (a computer's shows it whole already)."""
+    screen = getattr(app, "wallet_screen", None)
+    if screen is not None and screen.body.height > screen.scroll.height:
+        screen.scroll.scroll_y = 0
+
+
+def global_chat_menu():
+    if hasattr(M, "GlobalChatMenu"):
+        M.GlobalChatMenu(app.global_chat_screen).open()
+
+
+def global_chat_raw():
+    close_sheets()
+    screen = getattr(app, "global_chat_screen", None)
+    if screen is not None:
+        screen.set_raw(True)
+
+
+def node_test():
+    """Settings › Ferritecoin › Test, of the stand-in node found by its data
+    folder (its ferrite.conf's port, its cookie)."""
+    screen = getattr(app, "global_chat_screen", None)
+    if screen is None or not hasattr(M, "NodeTestSheet"):
+        return
+    screen.set_raw(False)
+    if_present(app, "close_global_chat")
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from fake_node import FakeNode
+    folder = os.path.join(os.environ["HOME"], "ferrite")
+    os.makedirs(folder, exist_ok=True)
+    node = NODE["node"] = FakeNode(network="main", cookie_dir=folder)
+    port = node.start().rstrip("/").rsplit(":", 1)[1]
+    with open(os.path.join(folder, "ferrite.conf"), "w") as conf:
+        conf.write(f"server=1\nrpcport={port}\n")
+    node.fund(M.address_script(me, M.CHAIN_PARAMS["main"]), 1_250_000_000)
+    M.save_chain_settings(source="node", node={"folder": folder})
+    app.chain.reset()
+    M.NodeTestSheet(app).open()
 
 
 def remote_computers():
@@ -2608,6 +2766,18 @@ STEPS = [
     (scan_steps, 0.8, "scan_steps"),
     (close_sheets, 0.3, None),
     (scan_inside, 0.8, "scan_inside"),
+    (close_sheets, 0.3, None),
+    # 23.0
+    (ferritecoin_settings, 1.2, "settings_ferritecoin"),
+    (global_chat_switch, 0.6, None),
+    (global_chat_words, 1.0, "global_chat_words"),
+    (open_wallet, 1.5, "wallet"),
+    (wallet_receive, 0.5, "wallet_receive"),
+    (lambda: if_present(app, "close_wallet"), 0.4, None),
+    (lambda: if_present(app, "open_global_chat"), 1.5, "global_chat"),
+    (global_chat_menu, 0.8, "global_chat_menu"),
+    (global_chat_raw, 0.8, "global_chat_raw"),
+    (node_test, 2.5, "node_test"),
     (close_sheets, 0.3, None),
 ]
 assert [s for *_, s in STEPS if s] == list(SCREENS)

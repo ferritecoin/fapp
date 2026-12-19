@@ -2562,6 +2562,1004 @@ ecdsa_sign = ecdsa_sign_accel
 ecdh_shared_secret = ecdh_shared_secret_accel
 
 
+# ---- Ferritecoin: the chain core (23.0) -------------------------------------
+# Amounts, addresses, transactions, the legacy signature hash, signing, a
+# post made and read, and the rules by what a node can do. Pure functions
+# over the standard library and the crypto core above: nothing of the
+# messenger, so that this section can leave one day as a wallet's own core
+# (desktop/test_chain.py reads it alone and fails if it names anything
+# else). The key never comes here: tx_sign is handed the identity's signer.
+import bisect
+import dataclasses
+import decimal
+import json
+import re
+import unicodedata
+from typing import Callable, Optional
+
+FEC_SAT = 100_000_000                 # satoshi in one FEC
+FEC_MAX_SAT = 60_221_400 * FEC_SAT    # every FEC there will be (MAX_MONEY)
+COINBASE_WAIT = 100       # blocks before a coinbase is spent: 4.0's rule, kept
+MAX_FEE_SAT = 1_000_000   # 0.01 FEC: a fee above it needs sure=True
+MAX_FEE_RATE = 100        # sat a byte: a rate above it needs sure=True
+DUST_RELAY_SAT_KB = 30_000            # Ferrite Core's dust relay fee
+P2PKH_INPUT_BYTES = 148   # an input a compressed key signs, at its largest
+SIGHASH_ALL, SIGHASH_NONE, SIGHASH_SINGLE = 1, 2, 3
+SIGHASH_ANYONECANPAY = 0x80
+#: What an input signs when SIGHASH_SINGLE has no output of its own: the
+#: number 1, as Ferrite Core gives it (its old rule, kept by consensus).
+SIGHASH_ONE = (1).to_bytes(32, "little")
+
+
+@dataclasses.dataclass(frozen=True)
+class ChainParams:
+    """One network's numbers, as Ferrite Core's chainparams.cpp and
+    chainparamsbase.cpp have them."""
+    name: str           # "main", "test", "regtest"
+    p2pkh: int          # base58 version of a key's address
+    p2sh: tuple         # a script's address: both versions read, the 2nd shown
+    wif: int            # base58 version of a private key
+    hrp: str            # bech32's human-readable part
+    rpc_port: int
+    folder: str         # the network's folder inside the node's data folder
+
+
+CHAIN_PARAMS = {
+    "main": ChainParams("main", 36, (5, 35), 163, "fec", 9573, ""),
+    "test": ChainParams("test", 111, (196, 35), 239, "tfec", 19573,
+                        "testnet4"),
+    "regtest": ChainParams("regtest", 111, (196, 58), 239, "rfec", 19443,
+                           "regtest"),
+}
+
+
+# ---- amounts: whole satoshi, never a float ----------------------------------
+_AMOUNT_RE = re.compile(r"[0-9]+(?:\.[0-9]*)?|\.[0-9]+")
+
+
+def fec_to_sat(text: str) -> int:
+    """FEC as a person writes it ("1.5", "0.00000001") in whole satoshi.
+    Read as a Decimal, never a float; at most 8 places; no sign and no
+    exponent. ValueError says why in plain words."""
+    if not isinstance(text, str):
+        raise ValueError("an amount is written as text")
+    text = text.strip()
+    if not text:
+        raise ValueError("no amount was given")
+    if len(text) > 30 or not _AMOUNT_RE.fullmatch(text):
+        raise ValueError("an amount is digits with at most one point")
+    if len(text.partition(".")[2].rstrip("0")) > 8:
+        raise ValueError("an amount has at most 8 places after the point")
+    with decimal.localcontext() as ctx:
+        ctx.prec = 60                          # exact for anything 30 long
+        sat = decimal.Decimal(text) * FEC_SAT
+    if sat != sat.to_integral_value():
+        raise ValueError("an amount has at most 8 places after the point")
+    if sat > FEC_MAX_SAT:
+        raise ValueError("more FEC than there will ever be")
+    return int(sat)
+
+
+def sat_to_fec(sat: int) -> str:
+    """Whole satoshi as FEC for a screen: "1.5", "0.00000001", "0"."""
+    if isinstance(sat, bool) or not isinstance(sat, int):
+        raise ValueError("an amount in satoshi is a whole number")
+    whole, part = divmod(abs(sat), FEC_SAT)
+    text = f"{whole}.{part:08d}".rstrip("0").rstrip(".")
+    return ("-" if sat < 0 else "") + text
+
+
+def amount_sat(value) -> int:
+    """An amount as a node's JSON gives it (FEC, read as a Decimal, or a
+    whole number) in satoshi. ValueError for a float, a fraction of a
+    satoshi, a negative amount or more than there will ever be."""
+    if isinstance(value, bool) or not isinstance(value, (int,
+                                                         decimal.Decimal)):
+        raise ValueError("an amount is a number read exactly")
+    try:
+        with decimal.localcontext() as ctx:
+            ctx.prec = 60
+            sat = decimal.Decimal(value) * FEC_SAT
+            if not sat.is_finite() or sat != sat.to_integral_value() or \
+                    not 0 <= sat <= FEC_MAX_SAT:
+                raise ValueError("not an amount of FEC")
+    except decimal.DecimalException:
+        raise ValueError("not an amount of FEC") from None
+    return int(sat)
+
+
+# ---- addresses --------------------------------------------------------------
+_BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+_BECH32, _BECH32M = 1, 0x2BC830A3          # BIP 173's constant; BIP 350's
+
+
+def _bech32_polymod(values) -> int:
+    gen = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+    chk = 1
+    for value in values:
+        top = chk >> 25
+        chk = (chk & 0x1FFFFFF) << 5 ^ value
+        for i in range(5):
+            chk ^= gen[i] if (top >> i) & 1 else 0
+    return chk
+
+
+def _bech32_hrp_expand(hrp: str) -> list:
+    return [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+
+
+def bech32_decode(text: str) -> tuple:
+    """(hrp, data, constant) of a bech32 or bech32m string by BIP 173's
+    rules (90 characters at most, one case, the last "1" separates);
+    `constant` says which checksum it carries. ValueError otherwise."""
+    if not isinstance(text, str) or len(text) > 90:
+        raise ValueError("not a bech32 string: its length")
+    if any(ord(c) < 33 or ord(c) > 126 for c in text):
+        raise ValueError("not a bech32 string: a character outside it")
+    if text.lower() != text and text.upper() != text:
+        raise ValueError("not a bech32 string: mixed case")
+    text = text.lower()
+    pos = text.rfind("1")
+    if pos < 1:
+        raise ValueError("not a bech32 string: no human-readable part")
+    if pos + 7 > len(text):
+        raise ValueError("not a bech32 string: its checksum is too short")
+    data = [_BECH32_CHARSET.find(c) for c in text[pos + 1:]]
+    if -1 in data:
+        raise ValueError("not a bech32 string: a character outside it")
+    hrp = text[:pos]
+    constant = _bech32_polymod(_bech32_hrp_expand(hrp) + data)
+    if constant not in (_BECH32, _BECH32M):
+        raise ValueError("the address's checksum is wrong")
+    return hrp, data[:-6], constant
+
+
+def _bech32_encode(hrp: str, data: list, constant: int = _BECH32) -> str:
+    values = _bech32_hrp_expand(hrp) + data
+    mod = _bech32_polymod(values + [0] * 6) ^ constant
+    return hrp + "1" + "".join(
+        _BECH32_CHARSET[d] for d in data + [(mod >> 5 * (5 - i)) & 31
+                                            for i in range(6)])
+
+
+def _convert_bits(data, frombits: int, tobits: int, pad: bool):
+    """BIP 173's regrouping of bits; None where the padding is wrong."""
+    acc = bits = 0
+    out = []
+    maxv = (1 << tobits) - 1
+    for value in data:
+        if value < 0 or value >> frombits:
+            return None
+        acc = (acc << frombits) | value
+        bits += frombits
+        while bits >= tobits:
+            bits -= tobits
+            out.append((acc >> bits) & maxv)
+    if pad:
+        if bits:
+            out.append((acc << (tobits - bits)) & maxv)
+    elif bits >= frombits or ((acc << (tobits - bits)) & maxv):
+        return None
+    return out
+
+
+def _p2pkh(key_hash: bytes) -> bytes:
+    return b"\x76\xa9\x14" + key_hash + b"\x88\xac"
+
+
+def _p2sh(script_hash: bytes) -> bytes:
+    return b"\xa9\x14" + script_hash + b"\x87"
+
+
+def _witness_address(text: str, params: ChainParams) -> bytes:
+    hrp, data, constant = bech32_decode(text)
+    if hrp != params.hrp:
+        raise ValueError("an address of another network")
+    if not data:
+        raise ValueError("not an address: it has no witness version")
+    version = data[0]
+    program = _convert_bits(data[1:], 5, 8, False)
+    if version > 16 or program is None or not 2 <= len(program) <= 40 or \
+            (version == 0 and len(program) not in (20, 32)):
+        raise ValueError("not an address: its witness program is malformed")
+    if version > 0:
+        raise ValueError(f"an address of witness version {version}: it can "
+                         "be paid once the network's rules protect it")
+    if constant != _BECH32:
+        raise ValueError("the address's checksum is wrong")
+    return bytes([0, len(program)]) + bytes(program)
+
+
+def address_script(address: str, params: ChainParams) -> bytes:
+    """The output script that pays `address` on `params`' network: a key's
+    (P2PKH), a script's (P2SH, either version) or witness version 0 (20 or
+    32 bytes). ValueError naming the reason for anything else: an MWEB
+    address, witness version 1 and above, a wrong checksum, another
+    network's address."""
+    if not isinstance(address, str) or not address.strip():
+        raise ValueError("no address was given")
+    text = address.strip()
+    if len(text) > 200:
+        raise ValueError("not an address: it is too long")
+    low = text.lower()
+    # A bech32 address is written in one case (BIP 173). An identity's
+    # address begins "Fec" (its proof of work) and one in 58 goes on with
+    # "1": mixed case, so base58, never bech32 (found by relay 14.0's tests).
+    if low.startswith(params.hrp + "1") and text in (low, text.upper()):
+        return _witness_address(text, params)
+    try:
+        version, payload = b58check_decode(text)
+    except ValueError:
+        version, payload = None, b""
+    if version is not None and len(payload) == 20:
+        if version == params.p2pkh:
+            return _p2pkh(payload)
+        if version in params.p2sh:
+            return _p2sh(payload)
+        if any(version == p.p2pkh or version in p.p2sh
+               for p in CHAIN_PARAMS.values()):
+            raise ValueError("an address of another network")
+    hrp = low.rpartition("1")[0]
+    if version is None and hrp.endswith("mweb"):
+        raise ValueError("an MWEB address: this wallet pays ordinary "
+                         "addresses only")
+    if version is None and hrp:
+        try:
+            other, _data, _constant = bech32_decode(text)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
+        if other != params.hrp:
+            raise ValueError("an address of another network")
+    raise ValueError("not an address (its checksum or its form is wrong)")
+
+
+def script_address(script: bytes, params: ChainParams) -> str:
+    """The address an output script pays on `params`' network, as Ferrite
+    Core writes it, or "" when it pays none of the kinds above."""
+    script = bytes(script)
+    if len(script) == 25 and script[:3] == b"\x76\xa9\x14" and \
+            script[23:] == b"\x88\xac":
+        return b58check_encode(params.p2pkh, script[3:23])
+    if len(script) == 23 and script[:2] == b"\xa9\x14" and script[22] == 0x87:
+        return b58check_encode(params.p2sh[1], script[2:22])
+    if len(script) in (22, 34) and script[0] == 0 and \
+            script[1] == len(script) - 2:
+        return _bech32_encode(params.hrp,
+                              [0] + _convert_bits(script[2:], 8, 5, True))
+    return ""
+
+
+def _is_witness_program(script: bytes) -> bool:
+    return 4 <= len(script) <= 42 and \
+        (script[0] == 0 or 0x51 <= script[0] <= 0x60) and \
+        script[1] + 2 == len(script)
+
+
+def dust_limit(script: bytes) -> int:
+    """The least an output paying `script` may carry and still be passed on
+    (Ferrite Core's GetDustThreshold at 30,000 sat a kB): P2PKH 5,460, P2SH
+    5,400, P2WPKH 2,940, P2WSH 3,300; 0 for an OP_RETURN."""
+    script = bytes(script)
+    if script[:1] == b"\x6a" or len(script) > 10_000:
+        return 0                                       # never spent
+    size = 8 + len(_varint(len(script))) + len(script)
+    size += (32 + 4 + 1 + 107 // 4 + 4) if _is_witness_program(script) \
+        else (32 + 4 + 1 + 107 + 4)
+    return max(1, DUST_RELAY_SAT_KB * size // 1000)
+
+
+# ---- transactions -----------------------------------------------------------
+@dataclasses.dataclass
+class TxIn:
+    """A coin spent: its transaction's id (as shown), its output, the
+    script that unlocks it, its sequence and its witness (read only)."""
+    txid: str
+    vout: int
+    script: bytes = b""
+    sequence: int = 0xFFFFFFFF
+    witness: list = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class TxOut:
+    sat: int
+    script: bytes
+
+
+@dataclasses.dataclass
+class Tx:
+    """A transaction. `hogex`: the block's MWEB integrating transaction,
+    which is read (its outputs are coins) but never made."""
+    version: int = 2
+    inputs: list = dataclasses.field(default_factory=list)
+    outputs: list = dataclasses.field(default_factory=list)
+    locktime: int = 0
+    hogex: bool = False
+
+
+def _varint(n: int) -> bytes:
+    if n < 0xFD:
+        return bytes([n])
+    if n <= 0xFFFF:
+        return b"\xfd" + n.to_bytes(2, "little")
+    if n <= 0xFFFFFFFF:
+        return b"\xfe" + n.to_bytes(4, "little")
+    return b"\xff" + n.to_bytes(8, "little")
+
+
+def _raw_bytes(raw) -> bytes:
+    """A transaction's bytes, given as bytes or as hex."""
+    if isinstance(raw, str):
+        try:
+            return bytes.fromhex(raw)
+        except ValueError:
+            raise ValueError("not hex") from None
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return bytes(raw)
+    raise ValueError("a transaction is bytes or hex")
+
+
+def _is_hex(text, size: int = -1) -> bool:
+    """Lower- or upper-case hex of whole bytes (`size` characters, when
+    given): what every id and script in an answer must be."""
+    return isinstance(text, str) and len(text) % 2 == 0 and \
+        (size < 0 or len(text) == size) and \
+        all(c in "0123456789abcdefABCDEF" for c in text)
+
+
+class _Reader:
+    """Reads a transaction's fields; ValueError where the bytes end early
+    or a size is not written in its shortest form (as Ferrite Core)."""
+
+    def __init__(self, raw: bytes) -> None:
+        self.raw, self.pos = raw, 0
+
+    def take(self, n: int) -> bytes:
+        if n < 0 or self.pos + n > len(self.raw):
+            raise ValueError("the transaction is cut short")
+        part = self.raw[self.pos:self.pos + n]
+        self.pos += n
+        return part
+
+    def number(self, n: int, signed: bool = False) -> int:
+        return int.from_bytes(self.take(n), "little", signed=signed)
+
+    def size(self, at_most: int) -> int:
+        first = self.number(1)
+        if first < 0xFD:
+            n = first
+        else:
+            width = {0xFD: 2, 0xFE: 4, 0xFF: 8}[first]
+            n = self.number(width)
+            if n < (0xFD, 0x10000, 0x100000000)[(width > 2) + (width > 4)]:
+                raise ValueError("a size not in its shortest form")
+        if n > at_most:
+            raise ValueError("a size larger than the transaction")
+        return n
+
+    def left(self) -> int:
+        return len(self.raw) - self.pos
+
+
+def tx_parse(raw) -> Tx:
+    """A transaction from its bytes (or hex): the legacy form, the witness
+    form, and the MWEB flag of a block's integrating transaction. Refuses
+    an MWEB transaction, flags it does not know, and anything left over."""
+    r = _Reader(_raw_bytes(raw))
+    tx = Tx(version=r.number(4, signed=True))
+    flags = 0
+    count = r.size(r.left() // 41)
+    if count == 0:
+        flags = r.number(1)
+        if flags == 0:
+            raise ValueError("a transaction with no inputs")
+        count = r.size(r.left() // 41)
+    for _ in range(count):
+        txid = r.take(32)[::-1].hex()
+        vout = r.number(4)
+        script = r.take(r.size(r.left()))
+        tx.inputs.append(TxIn(txid, vout, script, r.number(4)))
+    for _ in range(r.size(r.left() // 9)):
+        sat = r.number(8, signed=True)
+        tx.outputs.append(TxOut(sat, r.take(r.size(r.left()))))
+    if flags & 1:
+        flags ^= 1
+        for txin in tx.inputs:
+            txin.witness = [r.take(r.size(r.left()))
+                            for _ in range(r.size(r.left()))]
+        if not any(txin.witness for txin in tx.inputs):
+            raise ValueError("a witness flag with no witness")
+    if flags & 8:
+        flags ^= 8
+        if r.number(1) != 0 or not tx.outputs:
+            raise ValueError("an MWEB transaction: this wallet does not "
+                             "read those")
+        tx.hogex = True
+    if flags:
+        raise ValueError("a transaction flag this wallet does not know")
+    if not tx.inputs:
+        raise ValueError("a transaction with no inputs")
+    tx.locktime = r.number(4)
+    if r.left():
+        raise ValueError("bytes after the transaction")
+    return tx
+
+
+def tx_bytes(tx: Tx, witness: bool = False) -> bytes:
+    """The transaction's bytes: the legacy form (whose hash is its id), or
+    with `witness` the whole form Ferrite Core relays. ValueError for a
+    field out of its range."""
+    try:
+        return _tx_bytes(tx, witness)
+    except (AttributeError, OverflowError, TypeError) as exc:
+        raise ValueError(f"not a transaction: {type(exc).__name__}") \
+            from None
+
+
+def _tx_bytes(tx: Tx, witness: bool) -> bytes:
+    has_witness = witness and any(txin.witness for txin in tx.inputs)
+    flags = (1 if has_witness else 0) | (8 if witness and tx.hogex else 0)
+    out = bytearray(tx.version.to_bytes(4, "little", signed=True))
+    if flags:
+        out += b"\x00" + bytes([flags])
+    out += _varint(len(tx.inputs))
+    for txin in tx.inputs:
+        if not _is_hex(txin.txid, 64):
+            raise ValueError("an input's id is not 64 hex digits")
+        out += bytes.fromhex(txin.txid)[::-1]
+        out += txin.vout.to_bytes(4, "little")
+        out += _varint(len(txin.script)) + bytes(txin.script)
+        out += txin.sequence.to_bytes(4, "little")
+    out += _varint(len(tx.outputs))
+    for txout in tx.outputs:
+        out += txout.sat.to_bytes(8, "little", signed=True)
+        out += _varint(len(txout.script)) + bytes(txout.script)
+    if flags & 1:
+        for txin in tx.inputs:
+            out += _varint(len(txin.witness))
+            for item in txin.witness:
+                out += _varint(len(item)) + bytes(item)
+    if flags & 8:
+        out += b"\x00"                        # no MWEB transaction inside
+    out += tx.locktime.to_bytes(4, "little")
+    return bytes(out)
+
+
+def tx_id(raw) -> str:
+    """A transaction's id as shown: the hash of its legacy form, reversed."""
+    return sha256d(tx_bytes(tx_parse(raw)))[::-1].hex()
+
+
+def _push(data: bytes) -> bytes:
+    """`data` pushed in the shortest form a data push has."""
+    n = len(data)
+    if n == 0:
+        return b"\x00"
+    if n < 0x4C:
+        return bytes([n]) + data
+    if n <= 0xFF:
+        return b"\x4c" + bytes([n]) + data
+    if n <= 0xFFFF:
+        return b"\x4d" + n.to_bytes(2, "little") + data
+    return b"\x4e" + n.to_bytes(4, "little") + data
+
+
+def script_data(data: bytes) -> bytes:
+    """An OP_RETURN output's script: OP_RETURN and one push of `data` in
+    its shortest form (a length byte up to 75 bytes, so even one byte is
+    data the index returns, never a number)."""
+    return b"\x6a" + _push(bytes(data))
+
+
+# ---- the signature hash -----------------------------------------------------
+def _script_code(script: bytes) -> bytes:
+    """The script code as the signature hash writes it: its length less its
+    OP_CODESEPARATORs, then the script without them. As Ferrite Core's
+    SerializeScriptCode, it stops at a push that runs past the end."""
+    pos = begin = seps = 0
+    parts = []
+    end = len(script)
+    while pos < end:
+        op = script[pos]
+        pos += 1
+        if op <= 0x4E:
+            size = op
+            if op >= 0x4C:
+                width = {0x4C: 1, 0x4D: 2, 0x4E: 4}[op]
+                if end - pos < width:
+                    break
+                size = int.from_bytes(script[pos:pos + width], "little")
+                pos += width
+            if end - pos < size:
+                break
+            pos += size
+        elif op == 0xAB:                               # OP_CODESEPARATOR
+            seps += 1
+            parts.append(script[begin:pos - 1])
+            begin = pos
+    if begin != end:
+        parts.append(script[begin:pos])
+    return _varint(end - seps) + b"".join(parts)
+
+
+def tx_sighash_preimage(tx: Tx, index: int, script_code: bytes,
+                        hashtype: int) -> Optional[bytes]:
+    """What the legacy signature hash hashes, for input `index` signing
+    with `script_code` and `hashtype` (Ferrite Core's
+    CTransactionSignatureSerializer). None where SIGHASH_SINGLE has no
+    output of its own: that input signs SIGHASH_ONE."""
+    if not 0 <= index < len(tx.inputs):
+        raise ValueError("the transaction has no such input")
+    base = hashtype & 0x1F
+    single, none = base == SIGHASH_SINGLE, base == SIGHASH_NONE
+    if single and index >= len(tx.outputs):
+        return None
+    out = bytearray(tx.version.to_bytes(4, "little", signed=True))
+    chosen = [index] if hashtype & SIGHASH_ANYONECANPAY else \
+        range(len(tx.inputs))
+    out += _varint(len(chosen))
+    for k in chosen:
+        txin = tx.inputs[k]
+        out += bytes.fromhex(txin.txid)[::-1] + txin.vout.to_bytes(4, "little")
+        out += _script_code(bytes(script_code)) if k == index else b"\x00"
+        sequence = 0 if k != index and (single or none) else txin.sequence
+        out += sequence.to_bytes(4, "little")
+    count = 0 if none else index + 1 if single else len(tx.outputs)
+    out += _varint(count)
+    for k in range(count):
+        if single and k != index:
+            out += (-1).to_bytes(8, "little", signed=True) + b"\x00"
+        else:
+            txout = tx.outputs[k]
+            out += txout.sat.to_bytes(8, "little", signed=True)
+            out += _varint(len(txout.script)) + bytes(txout.script)
+    out += tx.locktime.to_bytes(4, "little")
+    out += (hashtype & 0xFFFFFFFF).to_bytes(4, "little")
+    return bytes(out)
+
+
+def tx_sighash(tx: Tx, index: int, script_code: bytes, hashtype: int) -> bytes:
+    """The legacy signature hash of input `index`, every hash type: the
+    32 bytes an input's signature signs (Ferrite Core's sighash.json)."""
+    pre = tx_sighash_preimage(tx, index, script_code, hashtype)
+    return SIGHASH_ONE if pre is None else sha256d(pre)
+
+
+# ---- signatures -------------------------------------------------------------
+def der_encode(sig64: bytes) -> bytes:
+    """A 64-byte signature (r, s) in strict DER (BIP 66), its S made low as
+    Ferrite Core's policy wants; the hash type byte is not added here."""
+    sig64 = bytes(sig64)
+    if len(sig64) != 64:
+        raise ValueError("a signature is 64 bytes")
+    r, s = int.from_bytes(sig64[:32], "big"), int.from_bytes(sig64[32:], "big")
+    if not (1 <= r < _N and 1 <= s < _N):
+        raise ValueError("a signature's numbers are out of range")
+    if s > _N // 2:
+        s = _N - s
+
+    def integer(value: int) -> bytes:
+        body = value.to_bytes((value.bit_length() + 7) // 8, "big")
+        if body[0] & 0x80:
+            body = b"\x00" + body                  # never read as negative
+        return b"\x02" + bytes([len(body)]) + body
+    body = integer(r) + integer(s)
+    return b"\x30" + bytes([len(body)]) + body
+
+
+def der_decode(der: bytes) -> tuple:
+    """(r, s) of a signature in strict DER by BIP 66's rules (without the
+    hash type byte). ValueError for any other form."""
+    sig = bytes(der)
+    size = len(sig)
+    if not 8 <= size <= 72 or sig[0] != 0x30 or sig[1] != size - 2:
+        raise ValueError("not strict DER: its frame")
+    len_r = sig[3]
+    if 5 + len_r >= size:
+        raise ValueError("not strict DER: R's length")
+    len_s = sig[5 + len_r]
+    if len_r + len_s + 6 != size:
+        raise ValueError("not strict DER: the lengths")
+    if sig[2] != 0x02 or len_r == 0 or sig[4] & 0x80 or \
+            (len_r > 1 and sig[4] == 0 and not sig[5] & 0x80):
+        raise ValueError("not strict DER: R")
+    if sig[len_r + 4] != 0x02 or len_s == 0 or sig[len_r + 6] & 0x80 or \
+            (len_s > 1 and sig[len_r + 6] == 0 and not sig[len_r + 7] & 0x80):
+        raise ValueError("not strict DER: S")
+    return (int.from_bytes(sig[4:4 + len_r], "big"),
+            int.from_bytes(sig[6 + len_r:], "big"))
+
+
+def tx_sign(tx: Tx, sign: Callable, pubkey33: bytes) -> Tx:
+    """`tx` with every input signed as a P2PKH coin of `pubkey33`,
+    SIGHASH_ALL. `sign(message)` is the identity's own signer
+    (IdentityManager.sign): it hashes its input once with SHA-256 before
+    ECDSA, so it is given the preimage hashed once, and signs the double
+    hash, which is the signature hash. Each signature is checked before it
+    is used. The key itself never comes here."""
+    pubkey33 = bytes(pubkey33)
+    point = compressed_to_pub(pubkey33)        # a real key, or ValueError
+    code = _p2pkh(hash160(pubkey33))
+    signed = []
+    for index, txin in enumerate(tx.inputs):
+        once = hashlib.sha256(
+            tx_sighash_preimage(tx, index, code, SIGHASH_ALL)).digest()
+        sig64 = sign(once)
+        if not isinstance(sig64, (bytes, bytearray)) or len(sig64) != 64 or \
+                not ecdsa_verify(once, bytes(sig64), point):
+            raise ValueError("the signer gave no valid signature")
+        script = _push(der_encode(sig64) + bytes([SIGHASH_ALL])) + \
+            _push(pubkey33)
+        signed.append(dataclasses.replace(txin, script=script, witness=[]))
+    return dataclasses.replace(tx, inputs=signed, outputs=list(tx.outputs))
+
+
+# ---- coins, payments, posts -------------------------------------------------
+def check_coin(coin: dict, raw_previous) -> int:
+    """The satoshi a coin holds, read from its whole previous transaction:
+    the bytes must hash to coin["txid"] and their output coin["vout"] must
+    pay coin["script"]. A relay's word about an amount is never taken.
+    ValueError otherwise."""
+    if not isinstance(coin, dict):
+        raise ValueError("not a coin")
+    txid, vout, script = coin.get("txid"), coin.get("vout"), coin.get("script")
+    if not _is_hex(txid, 64) or not _is_hex(script) or \
+            isinstance(vout, bool) or not isinstance(vout, int) or \
+            not 0 <= vout <= 0xFFFFFFFF:
+        raise ValueError("not a coin: its id, output or script")
+    raw = _raw_bytes(raw_previous)
+    tx = tx_parse(raw)
+    if sha256d(tx_bytes(tx))[::-1].hex() != txid.lower():
+        raise ValueError("the previous transaction is not the coin's")
+    if vout >= len(tx.outputs):
+        raise ValueError("the previous transaction has no such output")
+    out = tx.outputs[vout]
+    if out.script != bytes.fromhex(script):
+        raise ValueError("the coin's output pays another script")
+    if not 0 <= out.sat <= FEC_MAX_SAT:
+        raise ValueError("the coin's amount is out of range")
+    return out.sat
+
+
+def _is_p2pkh(script: bytes) -> bool:
+    return len(script) == 25 and script[:3] == b"\x76\xa9\x14" and \
+        script[23:] == b"\x88\xac"
+
+
+def _spendable(coins, tip_height: int) -> list:
+    """The coins a payment may spend, in the order it spends them:
+    confirmed ones first, oldest first; a waiting one only if it is this
+    device's own change (coin["own"]); a coinbase only once
+    COINBASE_WAIT blocks are on it. Only P2PKH coins: tx_sign signs those."""
+    usable = []
+    for coin in coins or ():
+        try:
+            sat, height, vout = coin["sat"], coin["height"], coin["vout"]
+            script = bytes.fromhex(coin["script"])
+            ok = _is_hex(coin["txid"], 64) and not isinstance(vout, bool) \
+                and isinstance(vout, int) and 0 <= vout <= 0xFFFFFFFF
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not ok or isinstance(sat, bool) or not isinstance(sat, int) or \
+                sat <= 0 or isinstance(height, bool) or \
+                not isinstance(height, int) or height < 0 or \
+                not _is_p2pkh(script):
+            continue
+        if height == 0 and not coin.get("own"):
+            continue                       # someone else's, still waiting
+        if coin.get("coinbase") and (height == 0 or
+                                     tip_height - height < COINBASE_WAIT):
+            continue
+        usable.append(coin)
+    usable.sort(key=lambda c: (c["height"] == 0, c["height"], c["txid"],
+                               c["vout"]))
+    return usable
+
+
+def _tx_size(inputs: int, scripts: list) -> int:
+    """A transaction's size once its P2PKH inputs are signed, at most."""
+    return 4 + len(_varint(inputs)) + inputs * P2PKH_INPUT_BYTES + \
+        len(_varint(len(scripts))) + \
+        sum(8 + len(_varint(len(s))) + len(s) for s in scripts) + 4
+
+
+def _check_rate(fee_rate: int) -> None:
+    if isinstance(fee_rate, bool) or not isinstance(fee_rate, int) or \
+            fee_rate < 1:
+        raise ValueError("bad_fee_rate")
+
+
+def _unsigned(chosen: list, outputs: list) -> Tx:
+    return Tx(inputs=[TxIn(c["txid"].lower(), c["vout"]) for c in chosen],
+              outputs=outputs)
+
+
+def build_payment(coins: list, to_script: bytes, sat: Optional[int],
+                  fee_rate: int, change_script: bytes, tip_height: int,
+                  sure: bool = False) -> tuple:
+    """(an unsigned Tx paying `sat` to `to_script`, its fee). `sat=None`
+    sends everything. Coins as the sources give them, spent in
+    _spendable's order. Change under its dust limit goes to the fee.
+    ValueError("fee_too_high") for a fee above MAX_FEE_SAT or a rate above
+    MAX_FEE_RATE unless `sure`; ValueError("below_dust"),
+    ValueError("not_enough")."""
+    to_script, change_script = bytes(to_script), bytes(change_script)
+    _check_rate(fee_rate)
+    if fee_rate > MAX_FEE_RATE and not sure:
+        raise ValueError("fee_too_high")
+    usable = _spendable(coins, tip_height)
+    if sat is None:
+        total = sum(c["sat"] for c in usable)
+        fee = fee_rate * _tx_size(len(usable), [to_script])
+        if not usable or total <= fee:
+            raise ValueError("not_enough")
+        if total - fee < dust_limit(to_script):
+            raise ValueError("below_dust")
+        chosen, outputs = usable, [TxOut(total - fee, to_script)]
+    else:
+        if isinstance(sat, bool) or not isinstance(sat, int) or sat <= 0:
+            raise ValueError("bad_amount")
+        if sat < dust_limit(to_script):
+            raise ValueError("below_dust")
+        chosen, total = [], 0
+        for coin in usable:
+            chosen.append(coin)
+            total += coin["sat"]
+            if total >= sat + fee_rate * _tx_size(len(chosen), [to_script]):
+                break
+        else:
+            raise ValueError("not_enough")
+        change = total - sat - fee_rate * _tx_size(
+            len(chosen), [to_script, change_script])
+        outputs = [TxOut(sat, to_script)]
+        if change >= dust_limit(change_script):
+            outputs.append(TxOut(change, change_script))
+        fee = total - sum(o.sat for o in outputs)
+    if fee > MAX_FEE_SAT and not sure:
+        raise ValueError("fee_too_high")
+    return _unsigned(chosen, outputs), fee
+
+
+def build_post(coins: list, data: bytes, fee_rate: int, change_script: bytes,
+               tip_height: int, data_bytes: int) -> tuple:
+    """(an unsigned Tx posting `data` in one OP_RETURN output, its fee):
+    the rest of the coins it spends back as change (under its dust limit,
+    to the fee). ValueError("too_long") above `data_bytes`,
+    ValueError("empty"), ValueError("not_enough"), and
+    ValueError("fee_too_high") as build_payment (a post is never sure)."""
+    data, change_script = bytes(data), bytes(change_script)
+    _check_rate(fee_rate)
+    if not data:
+        raise ValueError("empty")
+    if len(data) > data_bytes:
+        raise ValueError("too_long")
+    if fee_rate > MAX_FEE_RATE:
+        raise ValueError("fee_too_high")
+    post = script_data(data)
+    chosen, total = [], 0
+    for coin in _spendable(coins, tip_height):
+        chosen.append(coin)
+        total += coin["sat"]
+        if total >= fee_rate * _tx_size(len(chosen), [post]):
+            break
+    else:
+        raise ValueError("not_enough")
+    change = total - fee_rate * _tx_size(len(chosen), [post, change_script])
+    outputs = [TxOut(0, post)]
+    if change >= dust_limit(change_script):
+        outputs.append(TxOut(change, change_script))
+    fee = total - sum(o.sat for o in outputs)
+    if fee > MAX_FEE_SAT:
+        raise ValueError("fee_too_high")
+    return _unsigned(chosen, outputs), fee
+
+
+# ---- a post read: its text, or none -----------------------------------------
+#: Default_Ignorable_Code_Point (Unicode's DerivedCoreProperties.txt).
+_IGNORABLE = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C),
+              (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
+              (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F),
+              (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+              (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3),
+              (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF))
+#: Extended_Pictographic (Unicode's emoji-data.txt): what a joiner or an
+#: emoji's selector may follow.
+_PICTOGRAPHIC = (
+    (0x00A9, 0x00A9), (0x00AE, 0x00AE), (0x203C, 0x203C), (0x2049, 0x2049),
+    (0x2122, 0x2122), (0x2139, 0x2139), (0x2194, 0x2199), (0x21A9, 0x21AA),
+    (0x231A, 0x231B), (0x2328, 0x2328), (0x2388, 0x2388), (0x23CF, 0x23CF),
+    (0x23E9, 0x23F3), (0x23F8, 0x23FA), (0x24C2, 0x24C2), (0x25AA, 0x25AB),
+    (0x25B6, 0x25B6), (0x25C0, 0x25C0), (0x25FB, 0x25FE), (0x2600, 0x2605),
+    (0x2607, 0x2612), (0x2614, 0x2685), (0x2690, 0x2705), (0x2708, 0x2712),
+    (0x2714, 0x2714), (0x2716, 0x2716), (0x271D, 0x271D), (0x2721, 0x2721),
+    (0x2728, 0x2728), (0x2733, 0x2734), (0x2744, 0x2744), (0x2747, 0x2747),
+    (0x274C, 0x274C), (0x274E, 0x274E), (0x2753, 0x2755), (0x2757, 0x2757),
+    (0x2763, 0x2767), (0x2795, 0x2797), (0x27A1, 0x27A1), (0x27B0, 0x27B0),
+    (0x27BF, 0x27BF), (0x2934, 0x2935), (0x2B05, 0x2B07), (0x2B1B, 0x2B1C),
+    (0x2B50, 0x2B50), (0x2B55, 0x2B55), (0x3030, 0x3030), (0x303D, 0x303D),
+    (0x3297, 0x3297), (0x3299, 0x3299), (0x1F000, 0x1F0FF),
+    (0x1F10D, 0x1F10F), (0x1F12F, 0x1F12F), (0x1F16C, 0x1F171),
+    (0x1F17E, 0x1F17F), (0x1F18E, 0x1F18E), (0x1F191, 0x1F19A),
+    (0x1F1AD, 0x1F1E5), (0x1F201, 0x1F20F), (0x1F21A, 0x1F21A),
+    (0x1F22F, 0x1F22F), (0x1F232, 0x1F23A), (0x1F23C, 0x1F23F),
+    (0x1F249, 0x1F3FA), (0x1F400, 0x1F53D), (0x1F546, 0x1F64F),
+    (0x1F680, 0x1F6FF), (0x1F774, 0x1F77F), (0x1F7D5, 0x1F7FF),
+    (0x1F80C, 0x1F80F), (0x1F848, 0x1F84F), (0x1F85A, 0x1F85F),
+    (0x1F888, 0x1F88F), (0x1F8AE, 0x1F8FF), (0x1F90C, 0x1F93A),
+    (0x1F93C, 0x1F945), (0x1F947, 0x1FAFF), (0x1FC00, 0x1FFFD))
+_POST_MARKS = 8           # combining marks kept on one letter
+_POST_CLUSTER = 32        # code points kept in one cluster (an emoji's chain)
+
+
+def _in_ranges(cp: int, ranges: tuple) -> bool:
+    at = bisect.bisect_right(ranges, (cp, 0x10FFFF)) - 1
+    return at >= 0 and ranges[at][0] <= cp <= ranges[at][1]
+
+
+def _pictograph(ch: str) -> bool:
+    return _in_ranges(ord(ch), _PICTOGRAPHIC)
+
+
+def _hidden(cp: int) -> bool:
+    """A code point a post never shows: C1 controls, direction controls,
+    default-ignorable and blank ones, annotation and object characters,
+    private use, noncharacters."""
+    return 0x80 <= cp <= 0x9F or cp == 0x2800 or 0xFFF9 <= cp <= 0xFFFC or \
+        _in_ranges(cp, _IGNORABLE) or 0xE000 <= cp <= 0xF8FF or \
+        cp >= 0xF0000 and (cp & 0xFFFF) <= 0xFFFD or \
+        0xFDD0 <= cp <= 0xFDEF or (cp & 0xFFFE) == 0xFFFE
+
+
+def _after_emoji(text: str, i: int) -> bool:
+    """Whether text[i] (a joiner) follows an emoji: a pictograph, maybe
+    with its selector or a skin tone after it."""
+    j = i - 1
+    if j > 0 and (text[j] == "\ufe0f" or 0x1F3FB <= ord(text[j]) <= 0x1F3FF):
+        j -= 1
+    return j >= 0 and _pictograph(text[j])
+
+
+def clean_post(data: bytes) -> Optional[str]:
+    """A post's text to show, or None when its bytes are not strict UTF-8.
+    It follows Ferrite Core's src/fext/text.h in a shorter form: a line
+    break kept (CR LF, U+2028 and U+2029 become one); other C0 controls as
+    their control pictures (U+2400 + c), DEL as U+2421; C1 controls,
+    direction embeddings, overrides and isolates, default-ignorable,
+    private-use and noncharacters as U+FFFD; the joiners and variation
+    selectors kept only inside an emoji's sequence; at most 8 combining
+    marks a letter and 32 code points a cluster (the rest one U+FFFD). So
+    nothing Ferrite Core hides is shown."""
+    try:
+        text = bytes(data).decode("utf-8")
+    except (TypeError, ValueError):
+        return None
+    text = text.replace("\r\n", "\n").replace("\u2028", "\n") \
+        .replace("\u2029", "\n")
+    out = []
+    marks = size = 0
+    cut = joined = False
+    for i, ch in enumerate(text):
+        cp = ord(ch)
+        joins, mark, shown = False, False, ch
+        if ch == "\n":
+            pass
+        elif cp < 0x20:
+            shown = chr(0x2400 + cp)
+        elif cp == 0x7F:
+            shown = "\u2421"
+        elif cp == 0x200D and _after_emoji(text, i) and \
+                text[i + 1:i + 2] and _pictograph(text[i + 1]):
+            joins = True                      # a joiner inside an emoji
+        elif cp in (0xFE0E, 0xFE0F) and i > 0 and (
+                _pictograph(text[i - 1]) or (text[i - 1] in "0123456789#*"
+                                             and text[i + 1:i + 2] ==
+                                             "\u20e3")):
+            joins = True                      # an emoji's own selector
+        elif _hidden(cp):
+            shown = "\ufffd"
+        elif unicodedata.category(ch) in ("Mn", "Mc", "Me"):
+            joins = mark = True
+        elif joined or (0x1F3FB <= cp <= 0x1F3FF and i > 0 and
+                        _pictograph(text[i - 1])):
+            joins = True                      # after a joiner; a skin tone
+        joined = cp == 0x200D and joins
+        if not joins:
+            marks = size = 0
+            cut = False
+        if cut:
+            continue
+        if (mark and marks == _POST_MARKS) or size == _POST_CLUSTER:
+            if out[-1] == "\u200d":
+                out.pop()                    # a part kept ends on no joiner
+            out.append("\ufffd")              # the rest of it, once
+            cut = True
+            continue
+        marks += mark
+        size += 1
+        out.append(shown)
+    return "".join(out)
+
+
+def _duplicate_keys(pairs: list) -> dict:
+    keys = [key for key, _value in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("a key twice")
+    return dict(pairs)
+
+
+def post_kind(data: bytes) -> str:
+    """"token" when the data is an FEC-20 operation (the draft's §1: UTF-8
+    JSON, one object, every key and value a string, no key twice, "p"
+    exactly "fec-20"); "text" when clean_post gives text; "other"."""
+    data = bytes(data)
+    # Escapes are left open by the draft; Ferrite Core's guide refuses
+    # them, so a byte filter finds every operation: none is read here.
+    if b"\\" not in data:
+        try:
+            found = json.loads(data.decode("utf-8"),
+                               object_pairs_hook=_duplicate_keys)
+        except (RecursionError, ValueError):
+            found = None                       # also arrays nested deep
+        if isinstance(found, dict) and found.get("p") == "fec-20" and \
+                all(isinstance(v, str) for v in found.values()):
+            return "token"
+    return "text" if data and clean_post(data) is not None else "other"
+
+
+# ---- the rules by what a node can do (GLOBAL25) -----------------------------
+@dataclasses.dataclass(frozen=True)
+class ChainRules:
+    """What the app does with a node, by what the node can do (never by the
+    name of its version). `reason`: a phrase for a screen, "" for none."""
+    name: str               # "old", "3.3", "4.0"
+    can_send: bool
+    can_read_posts: bool
+    can_post: bool
+    data_bytes: int         # the most a post carries
+    reason: str
+
+
+#: One row a kind of node (PLAN_V23 4.3); a new release is one more row.
+#: data_bytes stays 80 in every row until POSTSIZE39 raises 4.0's.
+CHAIN_RULE_ROWS = {
+    "old": ChainRules("old", False, False, False, 80,
+                      "Sending needs Ferrite Core 3.3.0 or later"),
+    "3.3": ChainRules("3.3", True, False, False, 80,
+                      "The global chat needs Ferrite Core 4.0 with its "
+                      "OP_RETURN index"),
+    "4.0": ChainRules("4.0", True, True, True, 80, ""),
+}
+#: The OP_RETURN index's states in which it answers; any other state, or
+#: one not known, is read as not answering (opreturn-index.md).
+INDEX_SERVES = ("running", "backfilling", "paused_low_disk")
+
+
+def chain_facts(status: dict) -> dict:
+    """The facts chain_rules reads, from a source's status."""
+    status = status if isinstance(status, dict) else {}
+    index = status.get("index")
+    return {"version": status.get("version"),
+            "protocolversion": status.get("protocolversion"),
+            "softforks": status.get("softforks"),
+            "index": isinstance(index, dict) and
+            index.get("state") in INDEX_SERVES}
+
+
+def chain_rules(facts: dict) -> ChainRules:
+    """The row of CHAIN_RULE_ROWS for a node's facts: `version`,
+    `protocolversion`, `softforks` (names), `index` (the OP_RETURN index
+    answers in a state that serves). Anything not known is "old", also the
+    2024 branch that calls itself 4.0.0 (protocol 70016, no mwebkernel)."""
+    facts = facts if isinstance(facts, dict) else {}
+    version, forks = facts.get("version"), facts.get("softforks")
+    if isinstance(version, bool) or not isinstance(version, int) or \
+            version < 3_030_000 or \
+            not isinstance(forks, (list, tuple, set, frozenset)) or \
+            "mwebkernel" not in forks:
+        return CHAIN_RULE_ROWS["old"]
+    return CHAIN_RULE_ROWS["4.0" if facts.get("index") is True else "3.3"]
+
+
 # =============================================================================
 #  Configuration
 # =============================================================================
@@ -2595,7 +3593,7 @@ REQUIRE_TLS = _os.environ.get("FEXT_REQUIRE_TLS", "") not in ("", "0", "false")
 
 APP_NAME = "Ferritext"
 #: Must equal `version` in buildozer.spec — CI refuses to build if not.
-APP_VERSION = "22.1.1"
+APP_VERSION = "23.0.0"
 
 # The identity/QR payload keeps carrying the ORIGINAL tag. It is wire data
 # that older clients already produce and consume, so renaming the app must
@@ -17269,6 +18267,7 @@ def android_selftest() -> None:
         verdicts.append(_selftest_call_notice(say))
         verdicts += _selftest_location(say)                     # 21.0
         verdicts.append(_selftest_string_extra(say))            # 21.1
+        verdicts.append(_selftest_chain_sign(say))              # 23.0
         verdicts.append(_selftest_live_notice(say))
 
         def finish() -> None:
@@ -17380,6 +18379,45 @@ def _selftest_location(say: Callable[..., str], wait: float = 40.0,
     except Exception as exc:
         verdicts.append(say("location-service", "FAIL", repr(exc)))
     return verdicts
+
+
+#: 23.0: the emulators' known answer for the chain core. Signing is
+#: deterministic (RFC 6979), so a fixed payment signed with a fixed key is the
+#: same transaction on every device; this is its id as a computer makes it.
+SELFTEST_CHAIN_TXID = ("0a13cbcb096d9979b5eadbde239b4ead"
+                       "b14fea44436fa8160e79e583233f5d94")
+
+
+def _selftest_chain_payment(signer: Callable) -> str:
+    """The id of a fixed payment (PLAN_V23 §10) built by the chain core and
+    signed by `signer` (ecdsa_sign or ecdsa_sign_accel) with a fixed key
+    that holds nothing anywhere."""
+    seed = hashlib.sha256(b"Ferritext self-test key").digest()
+    priv = int.from_bytes(seed, "big") % _N
+    pub = pub_to_compressed(priv_to_pub(priv))
+    mine = _p2pkh(hash160(pub))
+    other = _p2pkh(hash160(pub_to_compressed(priv_to_pub(priv + 1))))
+    coins = [{"txid": "11" * 32, "vout": 0, "sat": 50_000_000, "height": 100,
+              "coinbase": False, "script": mine.hex()},
+             {"txid": "22" * 32, "vout": 1, "sat": 7_000, "height": 200,
+              "coinbase": False, "script": mine.hex()}]
+    tx, _fee = build_payment(coins, other, 12_345_678, 1, mine, 1000)
+    signed = tx_sign(tx, lambda message: signer(message, priv), pub)
+    return tx_id(tx_bytes(signed))
+
+
+def _selftest_chain_sign(say: Callable[..., str]) -> str:
+    """23.0: the chain core on the phone's own Python: the fixed payment,
+    signed by the pure signer and by libsecp256k1 where the build has it,
+    is the recorded transaction both times."""
+    try:
+        ids = [_selftest_chain_payment(s) for s in (ecdsa_sign,
+                                                    ecdsa_sign_accel)]
+        ok = ids[0] == ids[1] == SELFTEST_CHAIN_TXID
+        return say("chain-sign", "PASS" if ok else "FAIL",
+                   " ".join(i[:16] for i in ids))
+    except Exception as exc:
+        return say("chain-sign", "FAIL", repr(exc))
 
 
 def _selftest_live_notice(say: Callable[..., str], wait: float = 20.0,
@@ -25070,6 +26108,1219 @@ class ApiClient:
 
 
 # =============================================================================
+#  Ferritecoin: the two ways to the chain (23.0)
+#  ChainSource is what the screens hold: five calls, answered by the relay's
+#  signed routes (RelayChain) or by a Ferrite Core the person runs
+#  (NodeChain). Every answer is checked before it is used; calls run on a
+#  worker thread, never on the screen's. Neither is ever given the key.
+# =============================================================================
+import itertools
+
+
+class ChainError(Exception):
+    """Why a source gave no answer. `kind`: "unreachable", "auth",
+    "refused" (the node's whitelist, or the server's restriction),
+    "no_node" (the server has none), "old_relay" (no chain routes),
+    "no_index", "rejected" (`message`: the node's reason in plain words),
+    "bad_answer". `message` is plain words for a screen; `detail` holds
+    what a log or a test may want (the call, the node's code)."""
+
+    def __init__(self, kind: str, message: str = "") -> None:
+        super().__init__(f"{kind}: {message}" if message else kind)
+        self.kind, self.message = kind, message
+        self.detail: dict = {}
+
+
+class ChainSource:
+    """The five calls the screens make, each answered in the shapes of
+    CONTRACT.md §2 or with a ChainError. The screens hold one and do not
+    know which."""
+
+    def status(self) -> dict:
+        raise NotImplementedError
+
+    def coins(self, address: str) -> list:
+        raise NotImplementedError
+
+    def send(self, raw: bytes) -> str:
+        raise NotImplementedError
+
+    def tx(self, txid: str, since_height: int) -> dict:
+        raise NotImplementedError
+
+    def posts(self, before: Optional[str] = None, limit: int = 50) -> dict:
+        raise NotImplementedError
+
+
+#: A post's data is kept to its first 2,000 bytes, as the relay keeps it,
+#: so both sources show the same.
+POST_KEEP_BYTES = 2000
+_CURSOR_RE = re.compile(r"[A-Za-z0-9._:~+/=-]{1,256}")   # kept as it came
+_ADDRESS_RE = re.compile(r"[A-Za-z0-9]{1,100}")
+_FLAG_RE = re.compile(r"[a-z0-9_]{1,32}")
+
+#: The node's reasons for refusing a transaction, matched whole, in plain
+#: words: its own texts are never shown (PLAN_V23 §15).
+_NODE_REFUSALS = {
+    "min relay fee not met": "The fee is lower than the node takes",
+    "mempool min fee not met": "The fee is lower than the node takes now",
+    "insufficient fee": "The fee is lower than the node takes",
+    "dust": "An amount is too small to be passed on",
+    "missing-inputs": "A coin it spends is spent already, or not known yet",
+    "bad-txns-inputs-missingorspent":
+        "A coin it spends is spent already, or not known yet",
+    "bad-txns-inputs-missing":
+        "A coin it spends is spent already, or not known yet",
+    "txn-mempool-conflict": "A coin it spends is spent by another waiting "
+                            "payment",
+    "bad-txns-spends-conflicting-tx": "A coin it spends is spent by "
+                                      "another waiting payment",
+    "bad-txns-premature-spend-of-coinbase":
+        "It spends newly mined coins too early",
+    "non-mandatory-script-verify-flag": "Its signatures are not valid",
+    "mandatory-script-verify-flag-failed": "Its signatures are not valid",
+    "multi-op-return": "It holds more than one data output",
+    "scriptpubkey": "An output is of a kind or size the node does not pass "
+                    "on",
+    "tx-size": "It is too large",
+    "tx-size-small": "It is too small",
+    "too-long-mempool-chain": "Too many payments are waiting one on "
+                              "another: wait for a block",
+    "Transaction already in block chain": "It is in a block already",
+    "non-final": "It cannot go into a block yet",
+    "non-BIP68-final": "It cannot go into a block yet",
+    "bad-txns-nonfinal": "It cannot go into a block yet",
+    "bad-txns-in-belowout": "It pays out more than its coins hold",
+    "absurdly-high-fee": "Its fee is higher than the node allows",
+    "max-fee-exceeded": "Its fee is higher than the node allows",
+    "mempool full": "The node's list of waiting payments is full",
+    "TX decode failed": "It is not a transaction the node can read",
+}
+
+
+def node_refusal_words(reason) -> str:
+    """The node's reason for refusing a transaction (its reject reason, or
+    the message of an error -26, -25 or -27, as the relay passes on too)
+    in plain words; a reason not known is "The node refused it"."""
+    if not isinstance(reason, str):
+        return "The node refused it"
+    key = reason.split(", ")[0].split(" (")[0].split(". ")[0].strip()
+    return _NODE_REFUSALS.get(key, "The node refused it")
+
+
+def _bad(what: str) -> ChainError:
+    error = ChainError("bad_answer", "The answer could not be read")
+    error.detail = {"what": what}
+    return error
+
+
+def _want(value, kind: type, what: str):
+    """`value` when it is of `kind` (a bool is not taken for a number)."""
+    if not isinstance(value, kind) or (isinstance(value, bool) and
+                                       kind is not bool):
+        raise _bad(what)
+    return value
+
+
+def _want_int(value, low: int, high: int, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or \
+            not low <= value <= high:
+        raise _bad(what)
+    return value
+
+
+def _want_hex(value, size: int, what: str) -> str:
+    if not _is_hex(value, size):
+        raise _bad(what)
+    return value.lower()
+
+
+def _want_text(value, limit: int, what: str) -> str:
+    """Short text for a screen: printable ASCII kept, the rest '?'."""
+    if not isinstance(value, str) or len(value) > limit:
+        raise _bad(what)
+    return "".join(c if " " <= c <= "~" else "?" for c in value)
+
+
+def _want_address(value, what: str) -> str:
+    """An address as a node writes it: base58 or bech32 characters only,
+    or "" for none."""
+    if value == "":
+        return ""
+    if not isinstance(value, str) or not _ADDRESS_RE.fullmatch(value):
+        raise _bad(what)
+    return value
+
+
+def _want_flags(value) -> list:
+    """A post's flags: a flag not known is read as absent (the index's
+    rules for clients), one that is not a flag's word dropped too."""
+    if not isinstance(value, list) or not all(isinstance(f, str)
+                                              for f in value):
+        raise _bad("flags")
+    return [f for f in value if _FLAG_RE.fullmatch(f)][:64]
+
+
+def _kept_data(value, what: str) -> str:
+    """A post's data (hex) to its first POST_KEEP_BYTES."""
+    if not isinstance(value, str) or len(value) % 2 or \
+            not _is_hex(value[:2 * POST_KEEP_BYTES]):
+        raise _bad(what)
+    return value[:2 * POST_KEEP_BYTES].lower()
+
+
+def chain_status_checked(found) -> dict:
+    """A status (CONTRACT.md §2) with every field checked, the same from
+    either source; ChainError("bad_answer") for one not well formed."""
+    _want(found, dict, "status")
+    index = found.get("index")
+    if index is not None:
+        _want(index, dict, "index")
+        index = {"state": _want_text(index.get("state"), 32, "index.state"),
+                 "synced": _want(index.get("synced"), bool, "index.synced"),
+                 "tip": _want_int(index.get("tip"), -1, 10 ** 9,
+                                  "index.tip")}
+    network = found.get("network")
+    if network not in CHAIN_PARAMS:
+        raise _bad("network")
+    forks = _want(found.get("softforks"), list, "softforks")
+    if len(forks) > 64 or not all(isinstance(f, str) and len(f) <= 64
+                                  for f in forks):
+        raise _bad("softforks")
+    return {
+        "network": network,
+        "height": _want_int(found.get("height"), 0, 10 ** 9, "height"),
+        "headers": _want_int(found.get("headers"), -1, 10 ** 9, "headers"),
+        "synced": _want(found.get("synced"), bool, "synced"),
+        "pruned": _want(found.get("pruned"), bool, "pruned"),
+        "prune_height": _want_int(found.get("prune_height"), 0, 10 ** 9,
+                                  "prune_height"),
+        "fee_rate": _want_int(found.get("fee_rate"), 1, 10 ** 7, "fee_rate"),
+        "version": _want_int(found.get("version"), 0, 10 ** 9, "version"),
+        "subversion": _want_text(found.get("subversion"), 256, "subversion"),
+        "protocolversion": _want_int(found.get("protocolversion"), 0,
+                                     10 ** 9, "protocolversion"),
+        "softforks": list(forks),
+        "index": index}
+
+
+def _with_rules(status: dict) -> dict:
+    status["rules"] = chain_rules(chain_facts(status))
+    return status
+
+
+def _checked_coin(found) -> dict:
+    """A coin (CONTRACT.md §2) with every field checked."""
+    _want(found, dict, "coin")
+    return {"txid": _want_hex(found.get("txid"), 64, "coin.txid"),
+            "vout": _want_int(found.get("vout"), 0, 0xFFFFFFFF, "coin.vout"),
+            "sat": _want_int(found.get("sat"), 0, FEC_MAX_SAT, "coin.sat"),
+            "height": _want_int(found.get("height"), 0, 10 ** 9,
+                                "coin.height"),
+            "coinbase": _want(found.get("coinbase"), bool, "coin.coinbase"),
+            "script": _want_hex(found.get("script"), -1, "coin.script"),
+            "raw": _want_hex(found.get("raw", ""), -1, "coin.raw")}
+
+
+def _checked_post(found) -> dict:
+    """A post (CONTRACT.md §2) with every field checked; a hidden one keeps
+    no data, whatever came with it."""
+    _want(found, dict, "post")
+    hidden = _want(found.get("hidden", False), bool, "post.hidden")
+    blockhash = found.get("blockhash", "")
+    return {"txid": _want_hex(found.get("txid"), 64, "post.txid"),
+            "vout": _want_int(found.get("vout"), 0, 0xFFFFFFFF, "post.vout"),
+            "height": _want_int(found.get("height"), 0, 10 ** 9,
+                                "post.height"),
+            "blockhash": "" if blockhash == "" else
+            _want_hex(blockhash, 64, "post.blockhash"),
+            "time": _want_int(found.get("time"), 0, 2 ** 40, "post.time"),
+            "data": "" if hidden else _kept_data(found.get("data"),
+                                                 "post.data"),
+            "flags": _want_flags(found.get("flags", [])),
+            "paid_by": _want_address(found.get("paid_by", ""), "paid_by"),
+            "hidden": hidden}
+
+
+def _checked_page(found) -> dict:
+    _want(found, dict, "page")
+    posts = _want(found.get("posts"), list, "page.posts")
+    waiting = _want(found.get("waiting", []), list, "page.waiting")
+    after = found.get("next")
+    if after is not None and not (isinstance(after, str) and
+                                  _CURSOR_RE.fullmatch(after)):
+        raise _bad("page.next")
+    return {"posts": [_checked_post(p) for p in posts],
+            "next": after, "waiting": [_checked_post(p) for p in waiting]}
+
+
+def _checked_tx_state(found) -> dict:
+    _want(found, dict, "tx")
+    if found.get("state") not in ("waiting", "confirmed", "unknown"):
+        raise _bad("tx.state")
+    return {"state": found["state"],
+            "height": _want_int(found.get("height"), 0, 10 ** 9, "tx.height"),
+            "confirmations": _want_int(found.get("confirmations"), 0,
+                                       10 ** 9, "tx.confirmations")}
+
+
+def _check_cursor(before) -> None:
+    if before is not None and not (isinstance(before, str) and
+                                   _CURSOR_RE.fullmatch(before)):
+        raise ValueError("not a cursor of a page of posts")
+
+
+def _check_tx_args(txid, since_height) -> None:
+    if not _is_hex(txid, 64):
+        raise ValueError("not a transaction's id")
+    if isinstance(since_height, bool) or not isinstance(since_height, int) \
+            or since_height < 0:
+        raise ValueError("a height is a whole number, 0 or more")
+
+
+def _check_limit(limit) -> None:
+    if isinstance(limit, bool) or not isinstance(limit, int) or \
+            not 1 <= limit <= 1000:
+        raise ValueError("a page holds 1 to 1000 posts")
+
+
+def _script_for(address: str) -> bytes:
+    """The output script of an address of any of the networks."""
+    reasons = []
+    for params in CHAIN_PARAMS.values():
+        try:
+            return address_script(address, params)
+        except ValueError as exc:
+            reasons.append(str(exc))
+    raise ValueError(reasons[0])
+
+
+def _is_coinbase(tx: Tx) -> bool:
+    return len(tx.inputs) == 1 and tx.inputs[0].txid == "0" * 64 and \
+        tx.inputs[0].vout == 0xFFFFFFFF
+
+
+# ---- one's own node: JSON-RPC to Ferrite Core -------------------------------
+#: Every call a node is asked (PLAN_V23 Appendix B): no other, ever.
+NODE_CALLS = (
+    "getblockchaininfo", "getnetworkinfo", "getmempoolinfo",
+    "getbestblockhash", "getblockhash", "getblock", "scantxoutset",
+    "gettxout", "getrawtransaction", "getrawmempool", "estimatesmartfee",
+    "testmempoolaccept", "sendrawtransaction", "getopreturninfo",
+    "listopreturns", "getmempoolopreturns", "gettxopreturns")
+#: The OP_RETURN index's calls: a node without the index has none of them.
+INDEX_CALLS = ("getopreturninfo", "listopreturns", "getmempoolopreturns",
+               "gettxopreturns")
+NODE_ANSWER_MAX = 32 * 1024 * 1024      # an answer larger is not read
+TX_SEARCH_BLOCKS = 2000                 # tx() looks through this many at most
+#: coins() reads the node's waiting transactions this many to a request,
+#: and remembers what each pays (by its id) while it waits.
+POOL_READ_BATCH = 100
+_SCAN_BUSY = 'Scan already in progress, use action "abort" or "status"'
+
+
+class _RpcError(Exception):
+    """An error a node answered: its code and its (constant) message."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code, self.message = code, message
+
+
+def _no_constant(name: str):
+    raise ValueError(f"{name} is not a number JSON has")
+
+
+class NodeChain(ChainSource):
+    """A Ferrite Core the person runs, by JSON-RPC 1.0 over HTTP: basic
+    auth with a user and password, or the node's cookie, read at each
+    connection because the node writes a new one at every start.
+    Positional parameters and ids of its own; a batch for status; no call
+    outside NODE_CALLS; amounts read as Decimals, never floats. HTTP 401 is
+    "auth", 403 (the node's whitelist) "refused", no connection
+    "unreachable", -32601 on an index call "no_index"."""
+
+    def __init__(self, url: str, user: str = "", password: str = "",
+                 cookie_path: str = "", network: str = "main",
+                 timeout: float = 15) -> None:
+        if network not in CHAIN_PARAMS:
+            raise ValueError("a network is main, test or regtest")
+        if not isinstance(url, str) or not re.fullmatch(
+                r"https?://[A-Za-z0-9.\-\[\]:]+(:[0-9]{1,5})?/?", url):
+            raise ValueError("a node's address is http://host:port/")
+        self.url, self.user, self.cookie_path = url, user or "", \
+            cookie_path or ""
+        self._password = password or ""
+        self.network, self.params = network, CHAIN_PARAMS[network]
+        self.timeout = timeout
+        self._ids = itertools.count(1)
+        # 23.0: what each waiting transaction pays, by its id, read once
+        # (getrawtransaction) and dropped when it leaves the node's list.
+        self._pool: dict = {}
+        self._pool_lock = threading.Lock()
+
+    def __repr__(self) -> str:                 # never the password
+        return f"NodeChain({self.url!r}, network={self.network!r})"
+
+    # ---- the wire -----------------------------------------------------------
+    def _credentials(self) -> tuple:
+        if self._password:
+            return self.user, self._password
+        if self.cookie_path:
+            try:
+                text = Path(self.cookie_path).read_text("ascii").strip()
+            except (OSError, UnicodeDecodeError):
+                raise ChainError("auth", "The node's cookie file could not "
+                                 "be read: is Ferrite Core running, with "
+                                 "server=1?") from None
+            user, sep, password = text.partition(":")
+            if not sep:
+                raise ChainError("auth", "The node's cookie file is not one")
+            return user, password
+        return self.user, ""
+
+    def _post(self, payload, timeout: Optional[float] = None):
+        """The node's answer to one request: JSON read with Decimals, or a
+        ChainError for what is not an answer."""
+        body = json.dumps(payload).encode("utf-8")
+        user, password = self._credentials()
+        wait = timeout or self.timeout
+        try:
+            with requests.Session() as session:
+                # No proxy from the environment: the password goes with it.
+                session.trust_env = False
+                with session.post(self.url, data=body, timeout=(
+                        min(wait, 10), wait), auth=(user, password)
+                        if user or password else None, stream=True,
+                        allow_redirects=False,
+                        headers={"Content-Type": "application/json",
+                                 "User-Agent": "Ferritext"}) as resp:
+                    status = resp.status_code
+                    chunks, size = [], 0
+                    for chunk in resp.iter_content(65536):
+                        size += len(chunk)
+                        if size > NODE_ANSWER_MAX:
+                            raise _bad("size")
+                        chunks.append(chunk)
+        except requests.RequestException as exc:
+            log.info("chain: the node at %s did not answer (%s)", self.url,
+                     type(exc).__name__)
+            raise ChainError("unreachable", "The node could not be "
+                             "reached") from None
+        if status == 401:
+            raise ChainError("auth", "The node did not accept the sign-in")
+        if status == 403:
+            raise ChainError("refused", "The node's whitelist does not allow "
+                             "a call the app needs (rpcwhitelist)")
+        if status == 503:
+            raise ChainError("unreachable", "The node is busy")
+        if status not in (200, 400, 404, 500):
+            raise _bad(f"HTTP {status}")
+        try:
+            return json.loads(b"".join(chunks).decode("utf-8"),
+                              parse_float=decimal.Decimal,
+                              parse_constant=_no_constant)
+        except (RecursionError, ValueError):
+            raise _bad("JSON") from None
+
+    @staticmethod
+    def _reply(found, want_id: int):
+        """The result of one reply, or the node's _RpcError."""
+        if not isinstance(found, dict) or "result" not in found or \
+                "error" not in found or found.get("id") != want_id:
+            raise _bad("reply")
+        error = found["error"]
+        if error is not None:
+            if not isinstance(error, dict) or isinstance(
+                    error.get("code"), bool) or not isinstance(
+                    error.get("code"), int) or \
+                    not isinstance(error.get("message"), str):
+                raise _bad("error")
+            return _RpcError(error["code"], error["message"][:500])
+        return found["result"]
+
+    def _rpc(self, method: str, params: list, timeout: Optional[float] = None,
+             extra: bool = False):
+        """One call; its result, or _RpcError raised. `extra` lets the
+        owner's node check make generatetoaddress on regtest: the app
+        itself asks only NODE_CALLS."""
+        if method not in NODE_CALLS and not extra:
+            raise ValueError(f"{method} is not a call the app makes")
+        ident = next(self._ids)
+        got = self._reply(self._post({"id": ident, "method": method,
+                                      "params": params}, timeout), ident)
+        if isinstance(got, _RpcError):
+            log.info("chain: %s answered %s (%s)", method, got.code,
+                     got.message[:120])
+            raise got
+        return got
+
+    def _batch(self, calls: list) -> list:
+        """Several calls in one request: [(result, None) or (None,
+        _RpcError)] in their order. HTTP 403 for any of them refuses all."""
+        if not calls:
+            return []
+        for method, _params in calls:
+            if method not in NODE_CALLS:
+                raise ValueError(f"{method} is not a call the app makes")
+        idents = [next(self._ids) for _ in calls]
+        found = self._post([{"id": i, "method": m, "params": p}
+                            for i, (m, p) in zip(idents, calls)])
+        if not isinstance(found, list) or len(found) != len(calls):
+            raise _bad("batch")
+        by_id = {}
+        for reply in found:
+            if not isinstance(reply, dict) or reply.get("id") not in idents:
+                raise _bad("batch reply")
+            by_id[reply["id"]] = reply
+        out = []
+        for ident in idents:
+            if ident not in by_id:
+                raise _bad("batch reply")
+            got = self._reply(by_id[ident], ident)
+            out.append((None, got) if isinstance(got, _RpcError)
+                       else (got, None))
+        return out
+
+    def _error(self, method: str, error: _RpcError) -> ChainError:
+        """A node's error as a ChainError (its text is never shown)."""
+        if error.code == -32601 and method in INDEX_CALLS:
+            found = ChainError("no_index", "This node runs without the "
+                               "OP_RETURN index (opreturnindex=1)")
+        elif error.code == -32601:
+            found = ChainError("refused", "This node lacks a call the app "
+                               "needs")
+        elif error.code == -28:
+            found = ChainError("unreachable", "The node is starting")
+        elif method in INDEX_CALLS and error.code in (-1, -20):
+            found = ChainError("unreachable", "The node's OP_RETURN index "
+                               "cannot answer now")
+        else:
+            found = ChainError("bad_answer", "The node answered in a way "
+                               "the app did not expect")
+        found.detail = {"method": method, "code": error.code}
+        return found
+
+    def _call(self, method: str, params: list,
+              timeout: Optional[float] = None):
+        try:
+            return self._rpc(method, params, timeout)
+        except _RpcError as err:
+            raise self._error(method, err) from None
+
+    # ---- the five calls -----------------------------------------------------
+    def status(self) -> dict:
+        """One batch: getblockchaininfo, getnetworkinfo, getmempoolinfo,
+        estimatesmartfee and getopreturninfo. A whitelist without the
+        index's call reads as a node without the index."""
+        calls = [("getblockchaininfo", []), ("getnetworkinfo", []),
+                 ("getmempoolinfo", []), ("estimatesmartfee", [6]),
+                 ("getopreturninfo", [])]
+        try:
+            answers = self._batch(calls)
+        except ChainError as exc:
+            if exc.kind != "refused":
+                raise
+            answers = self._batch(calls[:4]) + [
+                (None, _RpcError(-32601, "refused"))]
+        for (method, _params), (_result, error) in zip(calls[:3],
+                                                       answers[:3]):
+            if error is not None:
+                raise self._error(method, error)
+        chain, net, pool = (a[0] for a in answers[:3])
+        estimate, info = answers[3][0], answers[4][0]
+        _want(chain, dict, "getblockchaininfo")
+        _want(net, dict, "getnetworkinfo")
+        _want(pool, dict, "getmempoolinfo")
+        pruned = _want(chain.get("pruned"), bool, "pruned")
+        forks = chain.get("softforks")
+        forks = sorted(forks) if isinstance(forks, dict) else []
+        height = _want_int(chain.get("blocks"), 0, 10 ** 9, "blocks")
+        headers = _want_int(chain.get("headers"), -1, 10 ** 9, "headers")
+        found = {
+            "network": chain.get("chain"), "height": height,
+            "headers": headers,
+            "synced": not _want(chain.get("initialblockdownload"), bool,
+                                "initialblockdownload") and
+            height >= headers,
+            "pruned": pruned,
+            "prune_height": chain.get("pruneheight") if pruned else 0,
+            "fee_rate": self._fee_rate(pool, estimate),
+            "version": net.get("version"),
+            "subversion": net.get("subversion"),
+            "protocolversion": net.get("protocolversion"),
+            "softforks": forks, "index": self._index_state(info)}
+        return _with_rules(chain_status_checked(found))
+
+    @staticmethod
+    def _fee_rate(pool: dict, estimate) -> int:
+        """Sat a byte, rounded up: the node's floor (its mempool's least fee
+        and its relay fee, a kB each) or its estimate, whichever is
+        higher; at least 1."""
+        try:
+            per_kb = max(amount_sat(pool.get("mempoolminfee")),
+                         amount_sat(pool.get("minrelaytxfee")))
+            if isinstance(estimate, dict) and "feerate" in estimate:
+                per_kb = max(per_kb, amount_sat(estimate["feerate"]))
+        except ValueError:
+            raise _bad("fee") from None
+        return max(1, -(-per_kb // 1000))
+
+    @staticmethod
+    def _index_state(info) -> Optional[dict]:
+        """status' index from getopreturninfo's answer: None without one,
+        and for one the app cannot read (the call is experimental: the
+        wallet must not fail with it)."""
+        if not isinstance(info, dict):
+            return None
+        tip = info.get("tip")
+        tip = tip.get("height") if isinstance(tip, dict) else -1
+        state = info.get("state")
+        if not isinstance(state, str) or not _FLAG_RE.fullmatch(state) or \
+                not isinstance(info.get("synced"), bool) or \
+                isinstance(tip, bool) or not isinstance(tip, int) or \
+                not -1 <= tip <= 10 ** 9:
+            log.info("chain: the node's getopreturninfo was not read")
+            return None
+        return {"state": state, "synced": info["synced"], "tip": tip}
+
+    def coins(self, address: str) -> list:
+        """The unspent coins of `address`: those in blocks by scantxoutset
+        with addr(…); the waiting ones (height 0), the outputs of the
+        node's waiting transactions that pay it (_waiting_coins); then
+        gettxout for each, in one batch, which gives `coinbase` and leaves
+        out a coin a waiting transaction spends. Those in blocks first,
+        oldest first; then the waiting ones."""
+        script = address_script(address, self.params)  # checked before use
+        found = self._scan(address)
+        _want(found, dict, "scantxoutset")
+        if found.get("success") is not True:
+            raise ChainError("unreachable", "The node stopped the coin scan")
+        coins = []
+        for item in _want(found.get("unspents"), list, "unspents"):
+            _want(item, dict, "unspent")
+            if bytes.fromhex(_want_hex(item.get("scriptPubKey"), -1,
+                                       "scriptPubKey")) != script:
+                raise _bad("unspent's script")
+            try:
+                sat = amount_sat(item.get("amount"))
+            except ValueError:
+                raise _bad("amount") from None
+            coins.append({
+                "txid": _want_hex(item.get("txid"), 64, "txid"),
+                "vout": _want_int(item.get("vout"), 0, 0xFFFFFFFF, "vout"),
+                "sat": sat, "height": _want_int(item.get("height"), 1,
+                                                10 ** 9, "height"),
+                "coinbase": False, "script": script.hex(), "raw": ""})
+        seen = {(c["txid"], c["vout"]) for c in coins}
+        coins += [c for c in self._waiting_coins(script)
+                  if (c["txid"], c["vout"]) not in seen]
+        answers = self._batch([("gettxout", [c["txid"], c["vout"], True])
+                               for c in coins])
+        kept = []
+        for coin, (result, error) in zip(coins, answers):
+            if error is not None:
+                raise self._error("gettxout", error)
+            if result is None:
+                continue                    # spent by a waiting transaction
+            _want(result, dict, "gettxout")
+            try:
+                same = amount_sat(result.get("value")) == coin["sat"]
+            except ValueError:
+                same = False
+            if not same:
+                raise _bad("gettxout's value")
+            coin["coinbase"] = _want(result.get("coinbase"), bool, "coinbase")
+            if coin["coinbase"] and not coin["height"]:
+                raise _bad("a waiting coinbase")
+            kept.append(coin)
+        kept.sort(key=lambda c: (not c["height"], c["height"], c["txid"],
+                                 c["vout"]))
+        return kept
+
+    def _waiting_coins(self, script: bytes) -> list:
+        """The outputs of the node's waiting transactions that pay `script`,
+        as coins of height 0 (CONTRACT.md §2): getrawmempool, then
+        getrawtransaction (verbose) for each transaction not seen before,
+        POOL_READ_BATCH to a request. What each pays is kept by its id
+        while it waits, so a refresh reads only the new ones; one that
+        leaves the list between the two calls is passed over."""
+        listed = _want(self._call("getrawmempool", []), list,
+                       "getrawmempool")
+        ids = list(dict.fromkeys(_want_hex(t, 64, "getrawmempool")
+                                 for t in listed))
+        with self._pool_lock:
+            known = dict(self._pool)
+        new = [t for t in ids if t not in known]
+        for start in range(0, len(new), POOL_READ_BATCH):
+            chunk = new[start:start + POOL_READ_BATCH]
+            answers = self._batch([("getrawtransaction", [t, True])
+                                   for t in chunk])
+            for txid, (result, error) in zip(chunk, answers):
+                if error is None:
+                    known[txid] = self._outputs_of(txid, result)
+                elif error.code != -5:      # -5: no longer waiting
+                    raise self._error("getrawtransaction", error)
+        with self._pool_lock:
+            self._pool = {t: known[t] for t in ids if t in known}
+        return [{"txid": txid, "vout": vout, "sat": sat, "height": 0,
+                 "coinbase": False, "script": script.hex(), "raw": ""}
+                for txid in ids for vout, sat, paid in known.get(txid, ())
+                if paid == script]
+
+    @staticmethod
+    def _outputs_of(txid: str, found) -> tuple:
+        """((vout, sat, script), …) of a waiting transaction, from
+        getrawtransaction's verbose answer, every field checked."""
+        _want(found, dict, "getrawtransaction")
+        if _want_hex(found.get("txid"), 64, "txid") != txid:
+            raise _bad("getrawtransaction's txid")
+        outputs = []
+        for item in _want(found.get("vout"), list, "vout"):
+            _want(item, dict, "vout")
+            key = _want(item.get("scriptPubKey"), dict, "scriptPubKey")
+            try:
+                sat = amount_sat(item.get("value"))
+            except ValueError:
+                raise _bad("vout's value") from None
+            outputs.append((_want_int(item.get("n"), 0, 0xFFFFFFFF, "n"), sat,
+                            bytes.fromhex(_want_hex(key.get("hex"), -1,
+                                                    "scriptPubKey.hex"))))
+        return tuple(outputs)
+
+    def _scan(self, address: str):
+        """scantxoutset for one address. The node runs one scan at a time:
+        while another runs, this one waits a moment and asks again."""
+        for _attempt in range(5):
+            try:
+                return self._rpc("scantxoutset",
+                                 ["start", [f"addr({address})"]],
+                                 timeout=max(self.timeout, 120))
+            except _RpcError as err:
+                if err.code != -8 or err.message != _SCAN_BUSY:
+                    raise self._error("scantxoutset", err) from None
+            time.sleep(1.0)
+        raise ChainError("unreachable", "The node is busy with another "
+                         "coin scan")
+
+    def send(self, raw: bytes) -> str:
+        """testmempoolaccept, then sendrawtransaction. The id, or
+        ChainError("rejected") with the node's reason in plain words. One
+        the node holds already is sent: its id comes back."""
+        raw = bytes(raw)
+        txid = tx_id(raw)
+        try:
+            tried = self._rpc("testmempoolaccept", [[raw.hex()]])
+        except _RpcError as err:
+            raise self._send_error("testmempoolaccept", err) from None
+        _want(tried, list, "testmempoolaccept")
+        if len(tried) != 1:
+            raise _bad("testmempoolaccept")
+        verdict = _want(tried[0], dict, "testmempoolaccept")
+        if verdict.get("txid") != txid:
+            raise _bad("testmempoolaccept's txid")
+        if _want(verdict.get("allowed"), bool, "allowed") is False:
+            reason = verdict.get("reject-reason")
+            if reason in ("txn-already-in-mempool", "txn-already-known"):
+                return txid
+            raise self._refused(reason, "testmempoolaccept")
+        try:
+            sent = self._rpc("sendrawtransaction", [raw.hex()])
+        except _RpcError as err:
+            raise self._send_error("sendrawtransaction", err) from None
+        if sent != txid:
+            raise _bad("sendrawtransaction's txid")
+        return txid
+
+    @staticmethod
+    def _refused(reason, method: str) -> ChainError:
+        found = ChainError("rejected", node_refusal_words(reason))
+        found.detail = {"method": method, "reason": str(reason)[:200]}
+        return found
+
+    def _send_error(self, method: str, err: _RpcError) -> ChainError:
+        if err.code in (-22, -25, -26, -27):
+            found = self._refused(err.message, method)
+            found.detail["code"] = err.code
+            return found
+        return self._error(method, err)
+
+    def tx(self, txid: str, since_height: int) -> dict:
+        """Waiting (getrawtransaction finds it among the waiting ones), in a
+        block and how deep (it, or the blocks since `since_height` looked
+        through with getblock, at most TX_SEARCH_BLOCKS of them), or not
+        known."""
+        _check_tx_args(txid, since_height)
+        txid = txid.lower()
+        try:
+            found = self._rpc("getrawtransaction", [txid, True])
+        except _RpcError as err:
+            if err.code != -5:
+                raise self._error("getrawtransaction", err) from None
+            found = None
+        if found is not None:
+            _want(found, dict, "getrawtransaction")
+            if found.get("txid") != txid:
+                raise _bad("getrawtransaction's txid")
+            depth = found.get("confirmations", 0)
+            if not found.get("blockhash") or not depth:
+                return {"state": "waiting", "height": 0, "confirmations": 0}
+            block = self._call("getblock", [_want_hex(
+                found["blockhash"], 64, "blockhash"), 1])
+            _want(block, dict, "getblock")
+            return {"state": "confirmed",
+                    "height": _want_int(block.get("height"), 0, 10 ** 9,
+                                        "height"),
+                    "confirmations": _want_int(depth, 1, 10 ** 9,
+                                               "confirmations")}
+        chain = self._call("getblockchaininfo", [])
+        tip = _want_int(_want(chain, dict, "getblockchaininfo").get(
+            "blocks"), 0, 10 ** 9, "blocks")
+        first = max(since_height, tip - TX_SEARCH_BLOCKS + 1, 0)
+        for start in range(first, tip + 1, 50):
+            heights = list(range(start, min(start + 50, tip + 1)))
+            hashes = self._batch([("getblockhash", [h]) for h in heights])
+            blocks = self._batch([("getblock", [_want_hex(
+                result, 64, "getblockhash"), 1])
+                for result, error in hashes if error is None])
+            for result, error in blocks:
+                if error is not None or not isinstance(result, dict):
+                    continue                 # pruned: that block is not known
+                ids = result.get("tx")
+                if isinstance(ids, list) and txid in ids:
+                    height = _want_int(result.get("height"), 0, 10 ** 9,
+                                       "height")
+                    return {"state": "confirmed", "height": height,
+                            "confirmations": tip - height + 1}
+        return {"state": "unknown", "height": 0, "confirmations": 0}
+
+    def posts(self, before: Optional[str] = None, limit: int = 50) -> dict:
+        """A page of the global chat from the node's OP_RETURN index:
+        listopreturns "desc" with its cursor, newest first; on the first
+        page also the waiting ones (getmempoolopreturns). A cursor whose
+        block has left the chain gives the newest page again."""
+        _check_cursor(before)
+        _check_limit(limit)
+        try:
+            page = self._rpc("listopreturns", ["desc", before or "", limit])
+        except _RpcError as err:
+            if err.code != -5 or not before:
+                raise self._error("listopreturns", err) from None
+            page = self._call("listopreturns", ["desc", "", limit])
+        _want(page, dict, "listopreturns")
+        posts = [_index_post(row) for row in _want(page.get("rows"), list,
+                                                    "rows")]
+        after = page.get("next") if page.get("more") is True else None
+        if after is not None and not (isinstance(after, str) and
+                                      _CURSOR_RE.fullmatch(after)):
+            raise _bad("next")
+        waiting = []
+        if before is None:
+            try:
+                listed = self._rpc("getmempoolopreturns", [0, 1000, 1])
+            except _RpcError as err:
+                if err.code not in (-1, -32601):     # the list is off
+                    raise self._error("getmempoolopreturns", err) from None
+                listed = None
+            if listed is not None:
+                _want(listed, dict, "getmempoolopreturns")
+                shown = {(p["txid"], p["vout"]) for p in posts}
+                waiting = [p for p in (
+                    _index_post(row, waiting=True) for row in _want(
+                        listed.get("rows"), list, "rows"))
+                    if (p["txid"], p["vout"]) not in shown]
+                waiting.sort(key=lambda p: (-p["time"], p["txid"],
+                                            p["vout"]))
+                waiting = waiting[:limit]
+        return {"posts": posts, "next": after, "waiting": waiting}
+
+    # ---- the Test (PLAN_CHAIN 4.3, PLAN_V23 4.5) ----------------------------
+    def _probe(self, method: str, params: list) -> tuple:
+        """(allowed, words) for one call made with harmless arguments."""
+        try:
+            self._rpc(method, params, timeout=max(self.timeout, 120)
+                      if method == "scantxoutset" else None)
+        except _RpcError as err:
+            if err.code == -32601:
+                return False, ("not in this node: it runs without the "
+                               "OP_RETURN index" if method in INDEX_CALLS
+                               else "not in this node")
+            return True, "allowed"
+        except ChainError as exc:
+            return False, ("refused by the node's whitelist"
+                           if exc.kind == "refused" else exc.message)
+        return True, "allowed"
+
+    def test(self, address: str = "") -> list:
+        """The Test report: [(what, ok, detail)] in plain words: the round
+        trip, the version and its row of the rules, the network, blocks
+        against headers, pruned or not, the index's state, each call
+        allowed or refused, and one coin scan timed (of `address`, or of
+        a script nobody can pay)."""
+        report = []
+        started = time.monotonic()
+        try:
+            status = self.status()
+        except ChainError as exc:
+            report.append(("Reached the node", False, exc.message or exc.kind))
+            if exc.kind != "refused":
+                return report
+            status = None
+        else:
+            report.append(("Reached the node", True, "answered in %d ms" % (
+                (time.monotonic() - started) * 1000)))
+        if status is not None:
+            rules = status["rules"]
+            report.append(("Version", rules.can_send, "%s (version %d, "
+                           "protocol %d): rules %s%s" % (
+                               status["subversion"], status["version"],
+                               status["protocolversion"], rules.name,
+                               ": " + rules.reason if rules.reason else "")))
+            report.append(("Network", status["network"] == self.network,
+                           status["network"] if status["network"] ==
+                           self.network else "%s, not %s" % (
+                               status["network"], self.network)))
+            report.append(("Blocks", status["synced"], "%d of %d headers" % (
+                status["height"], status["headers"])))
+            report.append(("Pruned", True, "pruned below block %d" %
+                           status["prune_height"] if status["pruned"]
+                           else "not pruned"))
+            index = status["index"]
+            report.append(("OP_RETURN index", rules.can_read_posts,
+                           "%s, at block %d" % (index["state"], index["tip"])
+                           if index else "not kept: opreturnindex=1 gives "
+                           "the global chat"))
+        try:
+            best = self._rpc("getbestblockhash", [])
+        except (ChainError, _RpcError):
+            best = "00" * 32
+        best = best if _is_hex(best, 64) else "00" * 32
+        for method, params in (
+                ("getblockchaininfo", []), ("getnetworkinfo", []),
+                ("getmempoolinfo", []), ("estimatesmartfee", [6]),
+                ("getbestblockhash", []), ("getblockhash", [0]),
+                ("getblock", [best, 1]), ("scantxoutset", ["status"]),
+                ("gettxout", ["00" * 32, 0]),
+                ("getrawtransaction", ["00" * 32]), ("getrawmempool", []),
+                ("testmempoolaccept", [["00"]]),
+                ("sendrawtransaction", ["00"]), ("getopreturninfo", []),
+                ("listopreturns", ["desc", "", 1]),
+                ("getmempoolopreturns", [9007199254740991, 1, 0]),
+                ("gettxopreturns", ["00" * 32])):
+            allowed, words = self._probe(method, params)
+            report.append((f"Call {method}", allowed, words))
+        started = time.monotonic()
+        try:
+            if address:
+                self.coins(address)
+            else:
+                self._scan_raw()
+            report.append(("Coin scan", True, "%d ms" % (
+                (time.monotonic() - started) * 1000)))
+        except (ChainError, ValueError) as exc:
+            report.append(("Coin scan", False, getattr(
+                exc, "message", "") or str(exc)))
+        return report
+
+    def _scan_raw(self) -> None:
+        """One scan of the whole coin set for a script no coin can have
+        (an OP_RETURN), to time it."""
+        try:
+            self._rpc("scantxoutset", ["start", ["raw(6a)"]],
+                      timeout=max(self.timeout, 120))
+        except _RpcError as err:
+            raise self._error("scantxoutset", err) from None
+
+
+def _index_post(row, waiting: bool = False) -> dict:
+    """A post from one row of the OP_RETURN index (listopreturns', or with
+    `waiting` getmempoolopreturns'). The one place the app reads the
+    index's rows, whose shapes may change before 4.0.0: a change is made
+    here. A field not known is ignored; a paid_by type not known has no
+    address (the document's rules for clients)."""
+    _want(row, dict, "row")
+    paid = row.get("paid_by")
+    address = paid.get("address", "") if isinstance(paid, dict) and \
+        paid.get("type") == "script" else ""
+    return {
+        "txid": _want_hex(row.get("txid"), 64, "row.txid"),
+        "vout": _want_int(row.get("vout"), 0, 0xFFFFFFFF, "row.vout"),
+        "height": 0 if waiting else _want_int(row.get("height"), 0, 10 ** 9,
+                                              "row.height"),
+        "blockhash": "" if waiting else _want_hex(row.get("blockhash"), 64,
+                                                  "row.blockhash"),
+        "time": _want_int(row.get("time" if waiting else "blocktime"), 0,
+                          2 ** 40, "row.time"),
+        "data": _kept_data(row.get("data", ""), "row.data"),
+        "flags": _want_flags(row.get("flags", [])),
+        "paid_by": _want_address(address, "row.paid_by"),
+        "hidden": False}
+
+
+# ---- the server: the relay's signed routes ----------------------------------
+class RelayChain(ChainSource):
+    """The relay's routes under /api/chain/ (relay 14.0), signed as every
+    route is: GET with the fixed context "chain", send with
+    "chain.send.<body hash>". The relay passes its node's answers on; the
+    app checks them, and takes no coin's amount on its word: each coin's
+    whole previous transaction must hash to its id (check_coin)."""
+
+    def __init__(self, api: "ApiClient") -> None:
+        self.api = api
+
+    def _call(self, what: str, params: Optional[dict] = None,
+              body: Optional[dict] = None):
+        path = f"/api/chain/{what}"
+        try:
+            if body is not None:
+                return self.api._post_signed(path, body, "chain.send")
+            return self.api._get(path, params or {},
+                                 self.api._auth_headers("chain"))
+        except ApiClient.ApiError as exc:
+            raise self._error(exc) from None
+        except requests.RequestException:
+            raise ChainError("unreachable", "The server could not be "
+                             "reached") from None
+
+    @staticmethod
+    def _error(exc: "ApiClient.ApiError") -> ChainError:
+        code = exc.code
+        if exc.status == 404:
+            found = ChainError("old_relay", "This server is older than its "
+                               "chain's routes")
+        elif code == "no_node":
+            found = ChainError("no_node", "This server has no Ferrite Core "
+                               "beside it")
+        elif code == "no_index":
+            found = ChainError("no_index", "This server's node runs without "
+                               "the OP_RETURN index")
+        elif code == "rejected":
+            found = ChainError("rejected", node_refusal_words(exc.message))
+        elif code == "restricted":
+            found = ChainError("refused", "This server has stopped this "
+                               "identity's payments for a time")
+        elif code == "not_yours":
+            found = ChainError("refused", "This server answers for this "
+                               "identity's own address only")
+        elif code == "paused":
+            found = ChainError("unreachable", "This server has paused "
+                               "sending for now")
+        elif exc.status == 401:
+            found = ChainError("auth", "This server did not accept the "
+                               "identity's signature")
+        elif code == "bad_response":
+            found = _bad("relay")
+        elif exc.status >= 500:
+            found = ChainError("unreachable", "The server could not answer "
+                               "now")
+        else:
+            found = ChainError("refused", "The server refused the request")
+        found.detail = dict(exc.detail, status=exc.status, code=code)
+        return found
+
+    def status(self) -> dict:
+        return _with_rules(chain_status_checked(self._call("status")))
+
+    def coins(self, address: str) -> list:
+        """The coins of `address` (the signer's own, in 23.0). Each must
+        come with its whole previous transaction: a coin whose bytes do not
+        hash to its id, or do not pay this address, is left out and
+        logged; its amount and whether it is a coinbase are read from
+        those bytes."""
+        script = _script_for(address).hex()
+        found = _want(self._call("coins", {"address": address}), dict,
+                      "coins")
+        _want_int(found.get("tip"), 0, 10 ** 9, "tip")
+        kept = []
+        for item in _want(found.get("coins"), list, "coins"):
+            try:
+                coin = _checked_coin(item)
+                if coin["script"] != script:
+                    raise ValueError("it pays another address")
+                if not coin["raw"]:
+                    raise ValueError("it came without its transaction")
+                coin["sat"] = check_coin(coin, coin["raw"])
+                coin["coinbase"] = _is_coinbase(tx_parse(coin["raw"]))
+            except (ChainError, ValueError) as exc:
+                log.warning("chain: a coin the server gave was left out "
+                            "(%s:%s): %s", str(item.get("txid"))[:64]
+                            if isinstance(item, dict) else "?",
+                            item.get("vout") if isinstance(item, dict)
+                            else "?", getattr(exc, "kind", exc))
+                continue
+            kept.append(coin)
+        return kept
+
+    def send(self, raw: bytes) -> str:
+        raw = bytes(raw)
+        txid = tx_id(raw)
+        found = _want(self._call("send", body={"raw": raw.hex()}), dict,
+                      "send")
+        if not isinstance(found.get("txid"), str) or \
+                found["txid"].lower() != txid:
+            raise _bad("send's txid")
+        return txid
+
+    def tx(self, txid: str, since_height: int) -> dict:
+        _check_tx_args(txid, since_height)
+        return _checked_tx_state(self._call(
+            "tx", {"txid": txid.lower(), "since": since_height}))
+
+    def posts(self, before: Optional[str] = None, limit: int = 50) -> dict:
+        _check_cursor(before)
+        _check_limit(limit)
+        params = {"limit": limit}
+        if before is not None:
+            params["before"] = before
+        return _checked_page(self._call("posts", params))
+
+
+# ---- where a node is, and which source the person chose (prefs "chain") -----
+CHAIN_PREF = "chain"
+#: The node's password sealed by DeviceKeystore: what prefs.json holds is
+#: the keystore's sealed text or its reference, never the password.
+CHAIN_SECRET_PREF = "chain_secret"
+
+
+def default_node_folder() -> str:
+    """Where Ferrite Core keeps its data by default on this computer."""
+    if sys.platform == "win32":
+        return str(Path(os.environ.get("APPDATA") or
+                        Path.home() / "AppData" / "Roaming") / "Ferrite")
+    if sys.platform == "darwin":
+        return str(Path.home() / "Library" / "Application Support" /
+                   "Ferrite")
+    return str(Path.home() / ".ferrite")
+
+
+def _node_conf(path: Path) -> list:
+    """(section, name, value) of each setting of a ferrite.conf in its
+    order, read as Ferrite Core reads one: '#' starts a comment, [name] a
+    section, name=value a setting (section.name=value too)."""
+    try:
+        text = path.read_text("utf-8", errors="replace")[:1_000_000]
+    except OSError:
+        return []
+    found, section = [], ""
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip(" \t\r\n")
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+        elif "=" in line:
+            name, value = (part.strip(" \t\r\n")
+                           for part in line.split("=", 1))
+            full = f"{section}.{name}" if section else name
+            where, _dot, name = full.rpartition(".")
+            found.append((where, name, value))
+    return found
+
+
+def node_settings_from_folder(folder: str, network: str) -> dict:
+    """How to reach the Ferrite Core whose data folder is `folder`: its
+    ferrite.conf's rpcport (the network's section, or for the main network
+    the top), its rpcuser and rpcpassword (a section's first, then the
+    top's; the first of each wins, as in Ferrite Core), else its cookie
+    (<folder>/<network's folder>/.cookie, or rpccookiefile). Returns url,
+    user, password, cookie_path, and `found`: whether the folder is
+    there."""
+    params = CHAIN_PARAMS.get(network)
+    if params is None:
+        raise ValueError("a network is main, test or regtest")
+    base = Path(folder).expanduser()
+    found = base.is_dir()
+    conf = _node_conf(base / "ferrite.conf") if found else []
+
+    def setting(name: str, network_only: bool = False) -> str:
+        for where in (params.name, "") if not network_only or \
+                params.name == "main" else (params.name,):
+            for section, key, value in conf:
+                if section == where and key == name:
+                    return value
+        return ""
+    port = setting("rpcport", network_only=True)
+    port = int(port) if port.isdigit() and 0 < int(port) < 65536 \
+        else params.rpc_port
+    user, password, cookie = setting("rpcuser"), setting("rpcpassword"), ""
+    if not password:            # the node writes a cookie only then
+        user = ""
+        named = Path(setting("rpccookiefile") or ".cookie")
+        cookie = str(named if named.is_absolute()
+                     else base / params.folder / named)
+    return {"url": f"http://127.0.0.1:{port}/", "user": user,
+            "password": password, "cookie_path": cookie, "found": found}
+
+
+def chain_settings() -> dict:
+    """The person's chain settings (prefs.json "chain"), each value
+    checked, with defaults: the server, main, the global chat off."""
+    found = load_prefs().get(CHAIN_PREF)
+    found = found if isinstance(found, dict) else {}
+    node = found.get("node") if isinstance(found.get("node"), dict) else {}
+
+    def text(value, limit: int) -> str:
+        return value.strip() if isinstance(value, str) and \
+            len(value) <= limit else ""
+    return {"source": "node" if found.get("source") == "node" else "server",
+            "node": {"url": text(node.get("url"), 300),
+                     "user": text(node.get("user"), 200),
+                     "folder": text(node.get("folder"), 1000),
+                     "network": node.get("network")
+                     if node.get("network") in CHAIN_PARAMS else "main"},
+            "global_chat": found.get("global_chat") is True}
+
+
+def save_node_password(password: str) -> None:
+    """Keep the node's password with this device's keystore ("" forgets
+    it). BackupError where the device has none."""
+    save_pref(CHAIN_SECRET_PREF, DeviceKeystore.seal(
+        password.encode("utf-8")) if password else "")
+
+
+def node_password() -> str:
+    """The node's password the keystore keeps, or ""."""
+    sealed = load_prefs().get(CHAIN_SECRET_PREF)
+    if not isinstance(sealed, str) or not sealed:
+        return ""
+    try:
+        return DeviceKeystore.open(sealed).decode("utf-8")
+    except (BackupError, UnicodeDecodeError):
+        return ""
+
+
+def make_chain_source(app) -> Optional[ChainSource]:
+    """The source the person chose (Settings › Ferritecoin): their own
+    node, on a computer, else the server (phones offer the server only in
+    23.0). The node's address and sign-in come from its data folder where
+    one is named or none is typed; a typed user's password from the
+    keystore, else the one typed this run where there is none (23.0). None
+    when the source cannot be made: no relay client yet, or no node
+    address. A node that does not answer is never swapped for the server:
+    the call says so."""
+    settings = chain_settings()
+    if settings["source"] == "node" and not IS_ANDROID:
+        node = settings["node"]
+        url, user, password, cookie = node["url"], node["user"], "", ""
+        folder = node["folder"] or ("" if url else default_node_folder())
+        if folder:
+            found = node_settings_from_folder(folder, node["network"])
+            url = url or found["url"]
+            if not user:
+                user, password, cookie = found["user"], found["password"], \
+                    found["cookie_path"]
+        if user and not password:
+            # 23.0: where the device has no keystore, the password typed
+            # this run (ChainKeeper.password), never written.
+            password = node_password() or getattr(
+                getattr(app, "chain", None), "password", "")
+        try:
+            return NodeChain(url, user, password, cookie, node["network"])
+        except ValueError:
+            return None
+    api = getattr(app, "api", None)
+    return RelayChain(api) if api is not None else None
+
+
+# =============================================================================
 #  LocalStore — per-identity client-side history (plaintext stays local)
 # =============================================================================
 class LocalStore:
@@ -25278,6 +27529,45 @@ class LocalStore:
         name    TEXT NOT NULL,
         at      REAL NOT NULL
     );
+
+    -- 23.0 (schema 16): the chain. This device's own payments and posts,
+    -- and the coins it saw arrive: the chain has no index by address, so
+    -- this is the only list of them there is.
+    CREATE TABLE IF NOT EXISTS chain_tx (
+        txid    TEXT PRIMARY KEY,     -- as shown
+        kind    TEXT NOT NULL,        -- 'pay', 'post' or 'in'
+        sat     INTEGER NOT NULL DEFAULT 0,
+        fee     INTEGER NOT NULL DEFAULT 0,
+        other   TEXT NOT NULL DEFAULT '',    -- the other side's address
+        peer    TEXT NOT NULL DEFAULT '',    -- the chat it was paid in
+        cid     TEXT NOT NULL DEFAULT '',    -- its message there
+        height  INTEGER NOT NULL DEFAULT 0,  -- 0 while it waits
+        at      REAL NOT NULL,               -- made, or first seen
+        raw     TEXT NOT NULL DEFAULT ''     -- its bytes (hex) while it waits
+    );
+    -- The global chat's page last read, so it opens at once: one source's
+    -- at a time (emptied when the source changes).
+    CREATE TABLE IF NOT EXISTS chain_posts (
+        source    TEXT NOT NULL,      -- 'server' or 'node:<url>'
+        place     INTEGER NOT NULL,   -- its order on the page
+        txid      TEXT NOT NULL,
+        vout      INTEGER NOT NULL,
+        height    INTEGER NOT NULL DEFAULT 0,
+        blockhash TEXT NOT NULL DEFAULT '',
+        time      INTEGER NOT NULL DEFAULT 0,
+        data      TEXT NOT NULL DEFAULT '',   -- hex
+        flags     TEXT NOT NULL DEFAULT '[]', -- JSON
+        paid_by   TEXT NOT NULL DEFAULT '',
+        hidden    INTEGER NOT NULL DEFAULT 0,
+        waiting   INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (source, txid, vout)
+    );
+    -- How far the chat was read ('page': its source and cursor) and the
+    -- person's own mutes ('mute:<address>').
+    CREATE TABLE IF NOT EXISTS chain_state (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL DEFAULT ''
+    );
     """
 
     #: Current schema generation, recorded in PRAGMA user_version.
@@ -25305,7 +27595,10 @@ class LocalStore:
     #:   13   v18.1: contacts.away_at (their last automatic reply from us)
     #:   14   v19.0: pins (a chat's pinned messages) — a new table
     #:   15   v20.0: contacts.away_text (their own automatic reply)
-    SCHEMA_VERSION = 15
+    #:   16   v23.0: chain_tx, chain_posts, chain_state (the chain: this
+    #:        device's payments and posts, the global chat's last page,
+    #:        the person's mutes) — new tables only
+    SCHEMA_VERSION = 16
 
     #: Additive migrations: (table, column, statements). Applied when the
     #: column is missing, decided by inspection rather than by catching the
@@ -27543,6 +29836,88 @@ class LocalStore:
                 (peer, direction, body, int(status), int(read), created_at))
             self._db.commit()
             return True
+
+    # ---- 23.0 (schema 16): the chain ----------------------------------------
+    def keep_chain_page(self, source: str, page: dict) -> None:
+        """Keep the global chat's page last read (as a ChainSource gives
+        it: posts, next, waiting), so the chat opens at once: in place of
+        whatever was kept, and of one source at a time (`source`: "server"
+        or "node:<url>"), so another source's page is emptied."""
+        rows, seen = [], set()
+        # A post in a block wins over its copy among the waiting ones.
+        for waiting, posts in ((0, page.get("posts") or []),
+                               (1, page.get("waiting") or [])):
+            for post in posts:
+                key = (post["txid"], post["vout"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                rows.append((source, len(rows), post["txid"], post["vout"],
+                             post["height"], post["blockhash"], post["time"],
+                             post["data"], json.dumps(post["flags"]),
+                             post["paid_by"], int(bool(post["hidden"])),
+                             waiting))
+        with self._lock:
+            self._db.execute("DELETE FROM chain_posts")
+            self._db.executemany(
+                "INSERT INTO chain_posts (source, place, txid, vout, height, "
+                "blockhash, time, data, flags, paid_by, hidden, waiting) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+            self._db.execute("INSERT OR REPLACE INTO chain_state (key, value) "
+                             "VALUES ('page', ?)", (json.dumps(
+                                 {"source": source,
+                                  "next": page.get("next")}),))
+            self._db.commit()
+
+    def chain_page(self, source: str) -> Optional[dict]:
+        """The page keep_chain_page kept for `source`, in its shape, or
+        None: none kept, or another source's."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT value FROM chain_state WHERE key = 'page'").fetchone()
+            rows = self._db.execute(
+                "SELECT * FROM chain_posts WHERE source = ? ORDER BY place",
+                (source,)).fetchall()
+        try:
+            kept = json.loads(row["value"]) if row else None
+        except ValueError:
+            kept = None
+        if not isinstance(kept, dict) or kept.get("source") != source:
+            return None
+        page = {"posts": [], "next": kept.get("next"), "waiting": []}
+        for r in rows:
+            try:
+                flags = json.loads(r["flags"])
+            except ValueError:
+                flags = []
+            page["waiting" if r["waiting"] else "posts"].append({
+                "txid": r["txid"], "vout": r["vout"], "height": r["height"],
+                "blockhash": r["blockhash"], "time": r["time"],
+                "data": r["data"], "flags": flags if isinstance(
+                    flags, list) else [], "paid_by": r["paid_by"],
+                "hidden": bool(r["hidden"])})
+        return page
+
+    def set_chain_mute(self, address: str, muted: bool) -> None:
+        """The person's own mute of an address in the global chat (whoever
+        paid for a post): theirs, whichever source shows the chat."""
+        with self._lock:
+            if muted:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO chain_state (key, value) "
+                    "VALUES (?, ?)", ("mute:" + address, now_iso()))
+            else:
+                self._db.execute("DELETE FROM chain_state WHERE key = ?",
+                                 ("mute:" + address,))
+            self._db.commit()
+
+    def chain_mutes(self) -> list:
+        """The addresses the person muted in the global chat, sorted."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT key FROM chain_state WHERE "
+                "substr(key, 1, 5) = 'mute:' ORDER BY key").fetchall()
+        return [r["key"][5:] for r in rows]
 
 
 # =============================================================================
@@ -30361,6 +32736,19 @@ def icon_geometry(name: str, cx: float, cy: float, size: float, rgba,
         Line(points=arc(12, 9.6, 6.2, 148, 392) + G(12, 21.2),
              close=True, **line)
         dot(12, 9.6, 2.0)
+    elif name == "wallet":                     # 23.0: a wallet, its clasp
+        def R(x0, y0, x1, y1, r):
+            return (cx + (x0 - 12) * s, cy + (12 - y1) * s,
+                    (x1 - x0) * s, (y1 - y0) * s, r * s)
+        Line(points=G(5.6, 6.4, 15.4, 3.2, 16.6, 6.4), **line)
+        Line(rounded_rectangle=R(3.2, 6.4, 20.8, 19.8, 2.0), width=w)
+        Line(rounded_rectangle=R(14.4, 10.6, 20.8, 15.6, 1.4), width=w)
+        dot(17.4, 13.1, 1.2)
+    elif name == "broadcast":                  # 23.0: posts for everyone
+        dot(12, 12, 2.0)
+        for r in (4.9, 8.7):
+            Line(points=arc(12, 12, r, -40, 40), **line)
+            Line(points=arc(12, 12, r, 140, 220), **line)
     elif name in ("unread", "read"):           # a speech bubble...
         pts = G(3.6, 6.4) + arc(5.6, 6.4, 2.0, 180, 270) + \
             G(15.4, 4.4) + arc(15.4, 6.4, 2.0, 270, 360) + \
@@ -35088,7 +37476,8 @@ class NavDrawer(FloatLayout):
     page behind it fades back, blurred: a tinted copy of what was
     showing. Your identity heads it, with the others to switch
     to and a new one; then your profile, a new group and saved messages;
-    then settings and about. Tap outside it, or press back, to close it."""
+    then the wallet (and the global chat, while it is on: 23.0), settings
+    and about. Tap outside it, or press back, to close it."""
 
     progress = NumericProperty(0.0)
     WIDTH_SHARE, MAX_WIDTH = 0.8, dp(400)
@@ -35237,6 +37626,14 @@ class NavDrawer(FloatLayout):
                 lambda: self.close(lambda: app.open_conversation(
                     keys.address))))
             col.add_widget(Rule())
+            # 23.0: the identity's wallet, and the chain's public chat while
+            # it is switched on (Settings › Ferritecoin), beside Settings.
+            col.add_widget(DrawerRow("wallet", tr("Wallet"),
+                                     lambda: self.close(app.open_wallet)))
+            if chain_settings()["global_chat"]:
+                col.add_widget(DrawerRow(
+                    "broadcast", tr("Global chat"),
+                    lambda: self.close(app.open_global_chat)))
         col.add_widget(DrawerRow("sliders", tr("Settings"),
                                  lambda: self.close(app.open_settings_page)))
         col.add_widget(DrawerRow("info", tr("About"),
@@ -46222,6 +48619,20 @@ class PageScreen(SwipeGestures, Screen):
         """Anywhere on a page, a swipe to the right goes back."""
         return "back" if dx > 0 else None
 
+    def _qr(self, data: str, side=dp(184)) -> AnchorLayout:
+        """A QR code on its light plate (the profile's codes; 23.0: the
+        wallet's Receive)."""
+        holder = AnchorLayout(size_hint_y=None, height=side + dp(20))
+        plate = AnchorLayout(size_hint=(None, None),
+                             size=(side + dp(16), side + dp(16)))
+        paint_round(plate, T.plate, radius=dp(6))
+        img = KivyImage(size_hint=(None, None), size=(side, side),
+                        allow_stretch=True)
+        img.texture = qr_texture(data)
+        plate.add_widget(img)
+        holder.add_widget(plate)
+        return holder
+
     def _timer_row(self, peer: str, can_set: bool = True) -> "ListRow":
         """Disappearing messages: off, or how long — tap to change."""
         seconds = self.app.store.chat_timer(peer)[0]
@@ -47641,6 +50052,7 @@ class SettingsScreen(PageScreen):
                      tr("Off: made only when you make one")),
                     control=ToggleSwitch(auto, self._on_auto_backup)),
             reminder.row]))
+        self._ferritecoin()                         # 23.0
         self.body.add_widget(SectionHead(tr("Experimental")))
 
         def trial(key):
@@ -47673,6 +50085,144 @@ class SettingsScreen(PageScreen):
             tr("{version} is out", version=latest[0]) if latest
             else tr("Version, relay and type"),
             chevron=True, on_tap=lambda: AboutSheet(app).open())]))
+
+    # ---- 23.0: Settings › Ferritecoin -----------------------------------------
+    def _ferritecoin(self) -> None:
+        """Where the chain is read: the Ferritext server, or on a computer
+        one's own Ferrite Core (its folder, or its address and sign-in; its
+        Test; the lines for its ferrite.conf); and the global chat's
+        switch, off until its words are read. Placed after Backup and
+        before Experimental: it holds the identity's coins, which a backup
+        already carries (its key), and is the newest of the sections."""
+        chain = chain_settings()
+        self.body.add_widget(SectionHead(tr("Ferritecoin")))
+        rows = []
+        if chain_node_offered():
+            own = chain["source"] == "node"
+            rows.append(ListRow(
+                "wallet", tr("Where to read the chain"),
+                tr("My own Ferrite Core: nothing about your coins goes "
+                   "through the server") if own else
+                tr("Ferritext server: its own Ferrite Core answers, for "
+                   "this identity's address only"),
+                chevron=True, on_tap=self._choose_chain_source))
+            if own:
+                rows += self._node_rows(chain["node"])
+        else:
+            rows.append(ListRow(
+                "wallet", tr("Where to read the chain"),
+                tr("The Ferritext server. A phone's own node comes in a "
+                   "later version.")))
+        on = chain["global_chat"]
+        self.chat_switch = ToggleSwitch(on, self._on_global_chat)
+        rows.append(ListRow(
+            "broadcast", tr("Global chat"),
+            tr("On: Global chat in the menu. Posts are public and "
+               "permanent") if on else
+            tr("Off. The chain's public posts, to read: its words come "
+               "first"), control=self.chat_switch))
+        self.chain_card = rows_card(rows)
+        self.body.add_widget(self.chain_card)
+
+    def _node_rows(self, node: dict) -> list:
+        """One's own node: on this computer (its folder) or another (its
+        address, user and password), its Test, and Copy the lines."""
+        app = self.app
+        if node["url"]:
+            local = tr("Not used: the node on another computer answers")
+            remote = tr("{url}, as {user}", url=node["url"],
+                        user=node["user"] or "?") if node["user"] else \
+                tr("{url}, by the folder's sign-in", url=node["url"])
+        else:
+            local = node["folder"] or default_node_folder()
+            remote = tr("Off: Ferrite Core on this computer answers")
+        return [
+            ListRow("archive", tr("On this computer"), local, chevron=True,
+                    on_tap=lambda: NodeFolderSheet(app, self._chain_changed)
+                    .open()),
+            ListRow("link", tr("On another computer"), remote, chevron=True,
+                    on_tap=lambda: NodeAddressSheet(
+                        app, self._chain_changed).open()),
+            ListRow("check", tr("Test"),
+                    tr("Asks your node each call Ferritext makes, and says "
+                       "what it found"), chevron=True,
+                    on_tap=lambda: NodeTestSheet(app).open()),
+            ListRow("copy", tr("Copy the lines"),
+                    tr("For a node on another computer: what its "
+                       "ferrite.conf needs, with a user of its own and a "
+                       "fresh password this device keeps. Paste them in "
+                       "place of any made before."),
+                    on_tap=self._copy_node_lines)]
+
+    def _choose_chain_source(self) -> None:
+        """The server, or one's own node (a computer's choice in 23.0)."""
+        now = chain_settings()["source"]
+
+        def pick(source: str) -> None:
+            if source != now:
+                save_chain_settings(source=source)
+                self._chain_changed()
+        MenuSheet([("check" if now == "server" else "wallet",
+                    tr("Ferritext server"), lambda: pick("server")),
+                   ("check" if now == "node" else "wallet",
+                    tr("My own Ferrite Core"), lambda: pick("node"))],
+                  title=tr("Where to read the chain"),
+                  subtitle=tr("Your own node answers without the server, "
+                              "and its global chat is unmoderated. If it "
+                              "cannot be reached, Ferritext says so: it "
+                              "never changes this by itself.")).open()
+
+    def _chain_changed(self) -> None:
+        """The source or its sign-in changed: asked again from the new one,
+        and this section shown as it now is, where it was."""
+        self.app.chain.reset()
+        self.show()
+        Clock.schedule_once(lambda _dt: self.scroll.scroll_to(
+            self.chain_card, padding=dp(60), animate=False), 0)
+
+    def _on_global_chat(self, on: bool) -> None:
+        """Off at once; on only once its words are read (a switch turned
+        on stays off until then)."""
+        if not on:
+            save_chain_settings(global_chat=False)
+            self._chain_changed()
+            return
+        self.chat_switch.set_active(False)        # until the words are read
+
+        def yes() -> None:
+            save_chain_settings(global_chat=True)
+            self._chain_changed()
+        GlobalChatWordsSheet(yes).open()
+
+    def _copy_node_lines(self) -> None:
+        """Copy the lines: a fresh password, kept (by the keystore, or for
+        this run), the lines made with it, copied and shown."""
+        import ipaddress
+        from urllib.parse import urlsplit
+        app = self.app
+        node = chain_settings()["node"]
+        user = node["user"] or NODE_USER
+        password = base64.urlsafe_b64encode(os.urandom(32)).decode("ascii")
+        try:
+            host = urlsplit(node["url"]).hostname or ""
+            bind = str(ipaddress.ip_address(host)) if host else ""
+        except ValueError:
+            bind = ""
+
+        def work() -> None:
+            allow = home_network()
+            kept = app.chain.keep_password(password)
+            run_on_ui(done, node_conf_lines(user, password, bind, allow),
+                      kept)
+
+        def done(lines: str, kept: bool) -> None:
+            save_chain_settings(node={"user": user})
+            app.chain.reset()
+            app.copy_text(lines)
+            NodeLinesSheet(app, lines, kept, password).open()
+            if self.app.manager.current == "settings":
+                self.show()
+        threading.Thread(target=work, daemon=True).start()
 
     @staticmethod
     def _picker(icon: str, title: str, control: Widget,
@@ -47884,18 +50434,6 @@ class ProfileScreen(PageScreen):
             tr("Its key, chats and settings leave this device"), danger=True,
             on_tap=lambda: RemoveIdentityModal(app, keys.address).open())]))
 
-    def _qr(self, data: str, side=dp(184)) -> AnchorLayout:
-        holder = AnchorLayout(size_hint_y=None, height=side + dp(20))
-        plate = AnchorLayout(size_hint=(None, None),
-                             size=(side + dp(16), side + dp(16)))
-        paint_round(plate, T.plate, radius=dp(6))
-        img = KivyImage(size_hint=(None, None), size=(side, side),
-                        allow_stretch=True)
-        img.texture = qr_texture(data)
-        plate.add_widget(img)
-        holder.add_widget(plate)
-        return holder
-
     def _identity(self) -> None:
         keys, app = self.app.keys, self.app
         if not keys.has_identity:
@@ -47978,6 +50516,1364 @@ class ProfileScreen(PageScreen):
                              T.accent)
 
 
+
+# ---- 23.0: Ferritecoin's pages: the wallet, the global chat ------------------
+# Read only in 23.0: nothing here builds, signs or sends a transaction. The
+# pages hold a ChainSource through the app's ChainKeeper and never know
+# which one it is but to say so; every call runs on a worker thread.
+#: How often a page that shows the chain asks it again while it is open
+#: (CONTRACT.md §4: relay 14.0 sends no frame for it in 23.0).
+CHAIN_REFRESH = 30.0
+#: A post's text is folded after this many characters ("Show all").
+POST_FOLD = 500
+#: The global chat's page: this many posts a time ("Older" asks for more).
+POST_PAGE = 50
+#: Payers' names asked of the directory for one page, at most.
+POST_NAMES_ASKED = 50
+#: A payment link to an address (PLAN_V23 §11; N5 asks the team to confirm
+#: the scheme).
+FEC_LINK = "ferrite:"
+#: The user a node on another computer gives this app (Copy the lines).
+NODE_USER = "ferritext"
+
+#: The rules' words for a screen, by ChainRules.name and by whose node it
+#: is: the chain core's own `reason` is English (it uses nothing of the
+#: messenger), so a screen shows one of these.
+CHAIN_RULE_WORDS = {
+    ("node", "old"): N_("Your Ferrite Core is older than 3.3.0: the balance "
+                        "shows; sending will need 3.3.0 or later"),
+    ("server", "old"): N_("This server's Ferrite Core is older than 3.3.0: "
+                          "the balance shows; sending will need 3.3.0 or "
+                          "later"),
+    ("node", "3.3"): N_("The global chat needs Ferrite Core 4.0 with its "
+                        "OP_RETURN index (opreturnindex=1)"),
+    ("server", "3.3"): N_("The global chat needs Ferrite Core 4.0 with its "
+                          "OP_RETURN index beside this server"),
+}
+
+#: NodeChain.test()'s report in the app's phrases: its rows' names, and
+#: the words of its details that are always the same, the node's errors
+#: among them (N_ marks each for the packs; tr() finds it by its English).
+#: Details made with numbers are matched by TEST_DETAIL_FORMS; anything
+#: else (the node's version, a call's name) is shown as the report has it.
+TEST_WORDS = frozenset((
+    N_("Reached the node"), N_("Version"), N_("Network"), N_("Blocks"),
+    N_("Pruned"), N_("OP_RETURN index"), N_("Coin scan"), N_("allowed"),
+    N_("refused by the node's whitelist"), N_("not in this node"),
+    N_("not in this node: it runs without the OP_RETURN index"),
+    N_("not pruned"), N_("not kept: opreturnindex=1 gives the global chat"),
+    N_("The node could not be reached"),
+    N_("The node did not accept the sign-in"), N_("The node is starting"),
+    N_("The node is busy"),
+    N_("The node's whitelist does not allow a call the app needs "
+       "(rpcwhitelist)"),
+    N_("The node's cookie file could not be read: is Ferrite Core running, "
+       "with server=1?"),
+    N_("The node's cookie file is not one"),
+    N_("This node runs without the OP_RETURN index (opreturnindex=1)"),
+    N_("This node lacks a call the app needs"),
+    N_("The node's OP_RETURN index cannot answer now"),
+    N_("The node answered in a way the app did not expect"),
+    N_("The node stopped the coin scan"),
+    N_("The node is busy with another coin scan"),
+    N_("The answer could not be read")))
+TEST_DETAIL_FORMS = (
+    (re.compile(r"answered in (\d+) ms"), N_("answered in {ms} ms"), ("ms",)),
+    (re.compile(r"(\d+) of (-?\d+) headers"), N_("{height} of {headers} "
+                                                 "headers"),
+     ("height", "headers")),
+    (re.compile(r"pruned below block (\d+)"), N_("pruned below block "
+                                                 "{height}"), ("height",)),
+    (re.compile(r"([a-z_0-9]+), at block (-?\d+)"),
+     N_("{state}, at block {height}"), ("state", "height")),
+    (re.compile(r"(\d+) ms"), N_("{ms} ms"), ("ms",)),
+    (re.compile(r"([a-z]+), not ([a-z]+)"), N_("{found}, not {wanted}"),
+     ("found", "wanted")),
+)
+_TEST_VERSION = re.compile(r"(.*): rules ([a-z0-9.]+)(?:: .*)?", re.DOTALL)
+
+
+def test_row_words(what: str, detail: str) -> tuple:
+    """One row of NodeChain.test()'s report in the app's language: (what,
+    detail). A call's row keeps the call's own name."""
+    if what.startswith("Call "):
+        shown = tr("Call {name}", name=what[5:])
+    else:
+        shown = tr(what) if what in TEST_WORDS else what
+    found = _TEST_VERSION.fullmatch(detail) if what == "Version" else None
+    if found and found.group(2) in CHAIN_RULE_ROWS:
+        reason = chain_rule_words(CHAIN_RULE_ROWS[found.group(2)], True)
+        return shown, tr("{version}: rules {name}", version=found.group(1),
+                         name=found.group(2)) + (
+            "\n" + reason if reason else "")
+    if detail in TEST_WORDS:
+        return shown, tr(detail)
+    for pattern, phrase, names in TEST_DETAIL_FORMS:
+        found = pattern.fullmatch(detail)
+        if found:
+            return shown, tr(phrase, **dict(zip(names, found.groups())))
+    return shown, detail
+
+
+def chain_rule_words(rules, node: bool) -> str:
+    """What a node's rules leave out (ChainRules.name), as a screen says
+    it; "" when nothing is."""
+    phrase = CHAIN_RULE_WORDS.get(("node" if node else "server", rules.name))
+    return tr(phrase) if phrase else ""
+
+
+def chain_trouble(error: "ChainError", node: bool) -> str:
+    """Why a source gave no answer, in plain words of the app's phrases,
+    by its kind. A ChainError's own message is English, and the node's and
+    the server's texts are never shown."""
+    kind, message = error.kind, error.message
+    detail = error.detail if isinstance(error.detail, dict) else {}
+    if detail.get("no_source"):
+        return tr("Your node's address is not one: check it in Settings › "
+                  "Ferritecoin") if node else \
+            tr("Not connected to the server yet")
+    if detail.get("no_password"):
+        return tr("This computer keeps no password for your node: type it "
+                  "to read the chain")
+    if node:
+        if kind == "unreachable":
+            if message == "The node is starting":
+                return tr("Your Ferrite Core is starting: it answers in a "
+                          "moment")
+            if "busy" in message or "scan" in message or \
+                    "index" in message:
+                return tr("Your Ferrite Core is busy: it is asked again "
+                          "shortly")
+            return tr("Your Ferrite Core does not answer. Is it running, "
+                      "with server=1 in its ferrite.conf?")
+        if kind == "auth":
+            if "cookie" in message:
+                return tr("Ferritext cannot read your node's cookie: is "
+                          "Ferrite Core running, with server=1?")
+            return tr("Your Ferrite Core did not accept the sign-in: check "
+                      "the user and the password")
+        if kind == "refused":
+            return tr("Your Ferrite Core's rpcwhitelist leaves out a call "
+                      "Ferritext needs: Copy the lines in Settings › "
+                      "Ferritecoin has them all")
+        if kind == "no_index":
+            return tr("Your Ferrite Core keeps no OP_RETURN index: the "
+                      "global chat needs opreturnindex=1")
+        return tr("Your Ferrite Core answered in a way Ferritext did not "
+                  "expect")
+    if kind == "no_node":
+        return tr("This server has no Ferrite Core beside it")
+    if kind == "old_relay":
+        return tr("This server is older than the wallet: it needs relay "
+                  "14.0")
+    if kind == "no_index":
+        return tr("This server's Ferrite Core keeps no OP_RETURN index: "
+                  "the global chat needs it")
+    if kind == "unreachable":
+        return tr("The server could not be reached")
+    if kind == "auth":
+        return tr("The server did not accept this identity's signature")
+    if kind == "refused":
+        return tr("The server refused the request")
+    return tr("The server's answer could not be read")
+
+
+def chain_node_offered() -> bool:
+    """One's own node is offered on a computer; 23.0 gives a phone the
+    server only (Settings as a phone shows them, too)."""
+    return not (IS_ANDROID or os.environ.get("FEXT_SHOW_ANDROID_SETTINGS"))
+
+
+def save_chain_settings(**change) -> dict:
+    """prefs.json's "chain" (CONTRACT.md §5) with `change` made: source,
+    global_chat, and node (a dict, merged into what is kept). Never a
+    password: that is the keystore's (save_node_password)."""
+    found = chain_settings()
+    node = dict(found["node"], **(change.pop("node", None) or {}))
+    found.update(change)
+    found["node"] = {k: node.get(k, "") for k in ("url", "user", "folder",
+                                                   "network")}
+    save_pref(CHAIN_PREF, found)
+    return found
+
+
+def identity_chain_address(address: str, network: str) -> str:
+    """An identity's address on a network of the chain: on main its own
+    (an identity's address is a P2PKH address of the main network), on
+    another (a node on testnet or regtest) the same key's in that
+    network's form."""
+    if network == "main" or network not in CHAIN_PARAMS:
+        return address
+    return script_address(address_script(address, CHAIN_PARAMS["main"]),
+                          CHAIN_PARAMS[network])
+
+
+def node_url_typed(text: str) -> str:
+    """A node's address as a person types it ("192.168.1.20",
+    "nas.local:9573", "http://10.0.0.5:9573/") as NodeChain takes it
+    (http://host:port/; the port of the main network when none is given),
+    or "" for one that is not an address."""
+    from urllib.parse import urlsplit
+    text = (text or "").strip()
+    if not text or len(text) > 300:
+        return ""
+    if "://" not in text:
+        text = "http://" + text
+    try:
+        parts = urlsplit(text)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return ""
+    if parts.scheme not in ("http", "https") or not host or \
+            parts.path not in ("", "/") or parts.query or parts.fragment or \
+            parts.username is not None:
+        return ""
+    host = f"[{host}]" if ":" in host else host
+    url = f"{parts.scheme}://{host}:{port or CHAIN_PARAMS['main'].rpc_port}/"
+    return url if re.fullmatch(r"https?://[A-Za-z0-9.\-\[\]:]+"
+                               r"(:[0-9]{1,5})?/?", url) else ""
+
+
+def node_host_private(url: str) -> bool:
+    """The node's address is this computer or on a private network (one
+    of home): RPC carries its password unsealed (PLAN_CHAIN 4.3). A name
+    is not looked up; only one of a home network's kinds is taken."""
+    import ipaddress
+    from urllib.parse import urlsplit
+    try:
+        host = urlsplit(url).hostname or ""
+    except ValueError:
+        return False
+    try:
+        found = ipaddress.ip_address(host)
+    except ValueError:
+        return host == "localhost" or host.endswith(
+            (".local", ".lan", ".home", ".internal", ".home.arpa"))
+    return found.is_private or found.is_loopback or found.is_link_local
+
+
+def home_network() -> str:
+    """The network this computer is on at home, for a node's rpcallowip:
+    its own private IPv4 address as a /24; "" when it has none. A UDP
+    socket's route is asked, and nothing is sent."""
+    import ipaddress
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("10.254.254.254", 9))
+            here = ipaddress.ip_address(probe.getsockname()[0])
+    except (OSError, ValueError):
+        return ""
+    if not here.is_private or here.is_loopback or here.is_link_local:
+        return ""
+    return str(ipaddress.ip_network(f"{here}/24", strict=False))
+
+
+def node_conf_lines(user: str, password: str, bind: str = "",
+                    allow: str = "") -> str:
+    """What a node on another computer needs in its ferrite.conf for this
+    app (PLAN_CHAIN 4.3, PLAN_V23 Appendix B): RPC on and bound where this
+    computer reaches it (beside 127.0.0.1, for the node's own tools), open
+    to this computer's network alone; a user of its own whose password is
+    stored as Ferrite Core's share/rpcauth/rpcauth.py stores one (a salt
+    and its HMAC-SHA-256, never the password); the calls of NODE_CALLS and
+    no other, the node's other users left as they were; the OP_RETURN
+    index for the global chat (Ferrite Core 4.0; one before it passes the
+    line over)."""
+    salt = os.urandom(16).hex()
+    digest = _hmac.new(salt.encode("utf-8"), password.encode("utf-8"),
+                       hashlib.sha256).hexdigest()
+    binds = list(dict.fromkeys(("127.0.0.1", bind or "0.0.0.0")))
+    return "\n".join((
+        "# Ferritext on another computer: its own user, and the calls it "
+        "makes",
+        "server=1", *(f"rpcbind={b}" for b in binds),
+        f"rpcallowip={allow or '192.168.0.0/16'}",
+        f"rpcauth={user}:{salt}${digest}",
+        f"rpcwhitelist={user}:{','.join(NODE_CALLS)}",
+        "rpcwhitelistdefault=0",
+        "opreturnindex=1")) + "\n"
+
+
+class ChainKeeper:
+    """23.0: the chain as the pages see it (one an app). The source the
+    person chose (make_chain_source), made on a worker thread, since the
+    keystore may be asked for the node's password, and made again when the
+    choice changes (reset). Each call runs on a worker thread of its own,
+    one of a kind at a time, never on the screen's; its answer is handed to
+    the UI thread, and dropped if the source changed meanwhile. It keeps
+    what was last read, so a page opens with it, and the timer that asks
+    again every CHAIN_REFRESH seconds while the wallet or the global chat
+    is in front."""
+
+    def __init__(self, app: "FextApp") -> None:
+        self.app = app
+        self._lock = threading.Lock()
+        self._source: Optional[ChainSource] = None
+        self._made = False
+        self._age = 0                      # which source an answer is from
+        self._busy: dict = {}              # kind -> the age of its job
+        self._timer = None
+        self.status: Optional[dict] = None   # the last status, with rules
+        self.coins: Optional[list] = None    # the identity's, last read
+        self.trouble: Optional[ChainError] = None
+        self.raw = False                   # the global chat's Show raw
+        self.names: dict = {}              # payer's address -> username
+        #: A node's password typed where this computer has no keystore:
+        #: kept for this run only, never written (asked again next time).
+        self.password = ""
+
+    # ---- which source -------------------------------------------------------
+    def node(self) -> bool:
+        """The person chose their own node (a computer only, in 23.0)."""
+        return chain_settings()["source"] == "node" and not IS_ANDROID
+
+    def key(self) -> str:
+        """The source's name in chain_posts: "server", or "node:<url>"."""
+        if not self.node():
+            return "server"
+        node = chain_settings()["node"]
+        url = node["url"]
+        if not url:
+            folder = node["folder"] or default_node_folder()
+            try:
+                url = node_settings_from_folder(folder,
+                                                node["network"])["url"]
+            except ValueError:
+                url = ""
+        return "node:" + url
+
+    def needs_password(self) -> bool:
+        """A node on another computer, its user typed, and no password: not
+        kept (no keystore) nor typed this run. Asks the keystore."""
+        settings = chain_settings()
+        node = settings["node"]
+        return self.node() and bool(node["url"] and node["user"]) and \
+            not self.password and not node_password()
+
+    def keep_password(self, password: str) -> bool:
+        """The node's password, kept by this device's keystore (prefs.json
+        holds only what the keystore gives back: save_node_password), and
+        True; where there is none, or it will not keep it, held for this
+        run only, and False. Asks the keystore: off the UI thread."""
+        kept = False
+        if DeviceKeystore.available():
+            try:
+                save_node_password(password)
+                kept = True
+            except BackupError as exc:
+                log.warning("chain: the node's password was not kept: %s",
+                            exc)
+        self.password = "" if kept else password
+        return kept
+
+    def reset(self) -> None:
+        """The person changed the source or its sign-in, or the identity:
+        made again at the next call; what the other one said is dropped."""
+        with self._lock:
+            self._source, self._made = None, False
+            self._age += 1
+        self.status = self.coins = self.trouble = None
+
+    def _made_source(self, age: int) -> Optional[ChainSource]:
+        """The source of the person's choice as it was when a job was asked
+        (`age`), made once; None if it cannot be made."""
+        with self._lock:
+            if self._made and self._age == age:
+                return self._source
+        source = make_chain_source(self.app)
+        with self._lock:
+            if self._age == age:
+                self._source, self._made = source, True
+        return source
+
+    # ---- calls --------------------------------------------------------------
+    def run(self, kind: str, job: Callable, done: Callable) -> bool:
+        """job(source) on a worker thread, then done(result, error) on the
+        UI thread (error: a ChainError, or None). One job of a kind at a
+        time for the source now chosen: False, and nothing done, while one
+        runs (one asked of a source since let go does not count)."""
+        if self._busy.get(kind) == self._age:
+            return False
+        check_password, age = self.node(), self._age
+        self._busy[kind] = age
+
+        def work() -> None:
+            result, error = None, None
+            try:
+                if check_password and self.needs_password():
+                    error = ChainError("auth", "no password")
+                    error.detail = {"no_password": True}
+                    raise error
+                source = self._made_source(age)
+                if source is None:
+                    error = ChainError("unreachable", "no source")
+                    error.detail = {"no_source": True}
+                    raise error
+                result = job(source)
+            except ChainError as exc:
+                error = exc
+            except Exception:
+                log.exception("chain: %s failed", kind)
+                error = ChainError("bad_answer", "")
+            run_on_ui(self._done, kind, age, done, result, error)
+        threading.Thread(target=work, name=f"chain-{kind}",
+                         daemon=True).start()
+        return True
+
+    def _done(self, kind: str, age: int, done: Callable, result,
+              error) -> None:
+        if self._busy.get(kind) == age:
+            del self._busy[kind]
+        if age != self._age:
+            return                      # the source changed: its answer is old
+        done(result, error)
+
+    def busy(self, kind: str) -> bool:
+        return self._busy.get(kind) == self._age
+
+    # ---- asked again while a page shows it ----------------------------------
+    def watch(self) -> None:
+        """Ask again every CHAIN_REFRESH seconds while the wallet or the
+        global chat is in front; the timer ends itself once neither is."""
+        if self._timer is None:
+            self._timer = Clock.schedule_interval(self._tick, CHAIN_REFRESH)
+
+    def _tick(self, _dt) -> Optional[bool]:
+        app = self.app
+        current = app.manager.current
+        if current not in ("wallet", "global_chat"):
+            if self._timer is not None:
+                self._timer.cancel()
+            self._timer = None
+            return False
+        if app.foreground and not getattr(app, "locked", False):
+            if current == "wallet":
+                app.wallet_screen.refresh()
+            else:
+                app.global_chat_screen.refresh()
+        return None
+
+
+def offer_server_row(app: "FextApp", error: Optional["ChainError"]) -> list:
+    """Where one's own node gave no answer, the server offered in its
+    place, as a row to tap: the app never changes the source by itself
+    (PLAN_CHAIN 4.3); a missing password, a row that asks for it."""
+    if error is None or not app.chain.node():
+        return []
+    if isinstance(error.detail, dict) and error.detail.get("no_password"):
+        return [ListRow("key", tr("Type the node's password"),
+                        tr("Kept until Ferritext closes: this computer has "
+                           "no keystore to keep it"), chevron=True,
+                        on_tap=lambda: NodePasswordSheet(app).open())]
+    if error.kind not in ("unreachable", "auth", "refused", "bad_answer"):
+        return []
+    return [ListRow("wallet", tr("Use the Ferritext server instead"),
+                    tr("Its Ferrite Core answers until you choose yours "
+                       "again in Settings › Ferritecoin"), chevron=True,
+                    on_tap=app.use_chain_server)]
+
+
+def selectable_text(text: str, font_size, color: str) -> Widget:
+    """Text a person can select and copy, wrapped to the page's width (a
+    read-only field that looks like a label: SelectableText)."""
+    box = BoxLayout(orientation="vertical", size_hint_y=None,
+                    padding=[dp(20), dp(4), dp(20), dp(4)])
+    field = SelectableText(text=text, font_size=font_size,
+                           foreground_color=C(color), size_hint=(1, None))
+    field.bind(minimum_height=field.setter("height"))
+    field.height = field.minimum_height
+    box.add_widget(field)
+    box.bind(minimum_height=box.setter("height"))
+    return box
+
+
+class WalletScreen(PageScreen):
+    """23.0: this identity's wallet: its balance in FEC (in blocks, and
+    waiting for one), where it was read and how far, and Receive: the
+    address in full, its code, a ferrite: link. It reads only: nothing on
+    it builds, signs or sends a payment (23.1 sends)."""
+
+    def __init__(self, app: "FextApp", **kw):
+        super().__init__(app, "wallet", tr("Wallet"),
+                         lambda: app.close_wallet(), **kw)
+        self.appbar.add_widget(IconButton(
+            "retry", label=tr("Refresh"), pos_hint={"center_y": .5},
+            on_release=lambda _w: self.refresh(by_hand=True)))
+        self._receive_for: Optional[str] = None
+
+    def address(self) -> str:
+        """The identity's address on the network the source is on."""
+        status = self.app.chain.status or {}
+        return identity_chain_address(self.app.keys.address,
+                                      status.get("network", "main"))
+
+    def show(self) -> None:
+        """As last read, at once; then asked again."""
+        self.body.clear_widgets()
+        self._receive_for = None
+        if not self.app.keys.has_identity:
+            return
+        head = BoxLayout(orientation="vertical", size_hint_y=None,
+                         padding=[dp(20), dp(22), dp(20), dp(12)],
+                         spacing=dp(6))
+        head.bind(minimum_height=head.setter("height"))
+        head.add_widget(CapsLabel(tr("Balance"), size=11, color=T.accent,
+                                  tracking=0.16))
+        self.amount = InfoLabel("", font_size=fs(30))
+        self.waiting = InfoLabel("", color=T.text_2, font_size=fs(15.5))
+        self.state_line = InfoLabel("", color=T.text_3, font_size=fs(14.5),
+                                    italic=True)
+        for label in (self.amount, self.waiting, self.state_line):
+            head.add_widget(label)
+        self.body.add_widget(head)
+        self.offer = BoxLayout(orientation="vertical", size_hint_y=None,
+                               height=0)
+        self.offer.bind(minimum_height=self.offer.setter("height"))
+        self.body.add_widget(self.offer)
+        self.receive = BoxLayout(orientation="vertical", size_hint_y=None,
+                                 height=0)
+        self.receive.bind(minimum_height=self.receive.setter("height"))
+        self.body.add_widget(self.receive)
+        self.paint()
+        self.refresh()
+
+    def refresh(self, by_hand: bool = False) -> None:
+        """Ask the source for its status and this identity's coins."""
+        keys = self.app.keys
+        if not keys.has_identity:
+            return
+
+        def job(source: ChainSource) -> tuple:
+            status = source.status()
+            return status, source.coins(identity_chain_address(
+                keys.address, status["network"]))
+        if not self.app.chain.run("wallet", job, self._read) and by_hand:
+            self.app._set_status(tr("Already asking…"), COL_TEXT_DIM)
+
+    def _read(self, result, error) -> None:
+        chain = self.app.chain
+        if error is None:
+            chain.status, chain.coins = result
+            chain.trouble = None
+        else:
+            chain.trouble = error
+        self.app.wallet_screen.paint()     # this page, or the one made anew
+
+    def paint(self) -> None:
+        """The balance, the source's state and Receive, from what the
+        app's ChainKeeper last read."""
+        if not hasattr(self, "amount"):
+            return
+        chain = self.app.chain
+        node = chain.node()
+        coins, status = chain.coins, chain.status
+        if coins is None:
+            self.amount.text = tr("{amount} FEC", amount="…")
+            self.waiting.text = ""
+        else:
+            held = sum(c["sat"] for c in coins if c["height"])
+            waiting = sum(c["sat"] for c in coins if not c["height"])
+            self.amount.text = tr("{amount} FEC", amount=sat_to_fec(held))
+            lines = []
+            if waiting:
+                lines.append(tr("and {amount} FEC waiting for a block",
+                                amount=sat_to_fec(waiting)))
+            tip = (status or {}).get("height", 0)
+            young = [c for c in coins if c["coinbase"] and c["height"] and
+                     tip - c["height"] < COINBASE_WAIT]
+            if young:
+                lines.append(tr(
+                    "{amount} FEC of it newly mined: it can be spent from "
+                    "block {height}",
+                    amount=sat_to_fec(sum(c["sat"] for c in young)),
+                    height=max(c["height"] for c in young) + COINBASE_WAIT))
+            self.waiting.text = "\n".join(lines)
+        self.state_line.text = wallet_state_words(chain, node)
+        self.state_line.color = C(T.alert if chain.trouble is not None
+                                  else T.text_3)
+        self.offer.clear_widgets()
+        rows = offer_server_row(self.app, chain.trouble)
+        if rows:
+            self.offer.add_widget(rows_card(rows))
+        self.paint_receive(self.address())
+
+    def paint_receive(self, address: str) -> None:
+        """Receive: the address in full (it can be selected), Copy, the
+        link, its code (drawn as the profile draws it), whose it is."""
+        if address == self._receive_for:
+            return
+        self._receive_for = address
+        box, app = self.receive, self.app
+        box.clear_widgets()
+        box.add_widget(SectionHead(tr("Receive")))
+        box.add_widget(selectable_text(address, fs(17), T.text))
+        link = FEC_LINK + address
+        box.add_widget(rows_card([
+            ListRow("copy", tr("Copy address"),
+                    on_tap=lambda: app.copy_text(address)),
+            ListRow("link", tr("Copy link"), link,
+                    on_tap=lambda: app.copy_text(link))]))
+        box.add_widget(self._qr(address))
+        box.add_widget(InfoLabel(tr("Scan to pay this address"),
+                                 color=T.text_3, italic=True,
+                                 font_size=fs(14), halign="center"))
+        name = app.keys.username
+        box.add_widget(InfoLabel(
+            tr("Whoever pays it can see the name it belongs to: @{name}.",
+               name=name) if name else
+            tr("Whoever pays it can see the name it belongs to, once this "
+               "identity has one."), color=T.text_3, italic=True,
+            font_size=fs(15), padding=[dp(20), dp(8)]))
+
+
+def wallet_state_words(chain: ChainKeeper, node: bool) -> str:
+    """The source's state in a line or two: whose node, synced or catching
+    up and the height; what its rules leave out; or why it gave no
+    answer."""
+    if chain.trouble is not None:
+        return chain_trouble(chain.trouble, node)
+    status = chain.status
+    if status is None:
+        return tr("Reading the chain…")
+    source = tr("Your own Ferrite Core") if node else \
+        tr("The Ferritext server")
+    if status["synced"]:
+        line = tr("{source}: up to date, block {height}", source=source,
+                  height=status["height"])
+    else:
+        line = tr("{source}: catching up, block {height} of {headers}",
+                  source=source, height=status["height"],
+                  headers=status["headers"])
+    if status["network"] != "main":
+        line += f" · {status['network']}"
+    reason = chain_rule_words(status["rules"], node)
+    return line + ("\n" + reason if reason else "")
+
+
+def post_text(post: dict) -> Optional[str]:
+    """A post's text as the app shows it (clean_post), or None."""
+    if post.get("hidden") or not post.get("data"):
+        return None
+    try:
+        data = bytes.fromhex(post["data"])
+    except ValueError:
+        return None
+    return clean_post(data) if post_kind(data) == "text" else None
+
+
+def post_when(at: int) -> str:
+    """When a post was made (its block's time, or when the node first saw
+    it), as the app writes a time; "" for none, or for one no calendar
+    holds (a source may say any number up to 2**40)."""
+    try:
+        return when_text(at) if at else ""
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def token_fields(data: bytes) -> tuple:
+    """An FEC-20 operation's op, tick and amt as its JSON writes them
+    (post_kind says it is one), each cleaned as a post's text is and kept
+    short: nothing is computed from them."""
+    try:
+        found = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        found = {}
+    found = found if isinstance(found, dict) else {}
+
+    def field(name: str, limit: int) -> str:
+        value = found.get(name)
+        text = clean_post(value.encode("utf-8")) \
+            if isinstance(value, str) else None
+        text = (text or "").replace("\n", " ").strip()
+        return text if len(text) <= limit else text[:limit - 1] + "…"
+    return field("op", 24), field("tick", 24), field("amt", 40)
+
+
+class PostRow(ButtonBehavior, BoxLayout):
+    """23.0: one post of the global chat. Who paid for it; its text (folded
+    after POST_FOLD characters), a token's card, or "Hidden by this
+    server"; when and in which block; under Show raw its transaction,
+    output, block and data in hex. A tap opens its menu; a link in it asks
+    before it leaves the app (LinkSheet). No previews."""
+
+    def __init__(self, post: dict, paid: str, raw: bool, unfolded: bool,
+                 on_menu: Callable, on_link: Callable, on_unfold: Callable,
+                 **kw):
+        kw.setdefault("orientation", "vertical")
+        kw.setdefault("size_hint_y", None)
+        kw.setdefault("padding", [dp(20), dp(12), dp(20), dp(12)])
+        kw.setdefault("spacing", dp(5))
+        super().__init__(**kw)
+        self.bind(minimum_height=self.setter("height"))
+        self.post = post
+        try:
+            data = bytes.fromhex(post["data"]) if post["data"] else b""
+        except ValueError:
+            data = b""
+        self.kind = "hidden" if post["hidden"] else post_kind(data)
+        waiting = not post["height"]
+        top = BoxLayout(size_hint_y=None, height=line_height(14),
+                        spacing=dp(8))
+        top.add_widget(single_line(paid, fs(14), T.text_3, italic=True))
+        if waiting:
+            top.add_widget(caps_tag(tr("waiting")))
+        self.add_widget(top)
+        self.text = None
+        if self.kind == "hidden":
+            self.add_widget(InfoLabel(tr("Hidden by this server"),
+                                      color=T.text_3, italic=True,
+                                      font_size=fs(16)))
+        elif self.kind == "token":
+            self.add_widget(self._token(data))
+        elif self.kind == "text":
+            self._text(clean_post(data) or "", unfolded, on_link, on_unfold)
+        else:
+            self.add_widget(InfoLabel(
+                trn("Data that is not text ({n} byte)",
+                    "Data that is not text ({n} bytes)", len(data)),
+                color=T.text_3, italic=True, font_size=fs(15)))
+        when = post_when(post["time"])
+        foot = tr("{when} · waiting for a block", when=when) if waiting \
+            else tr("{when} · block {height}", when=when,
+                    height=post["height"])
+        self.add_widget(single_line(foot.lstrip(" ·"), fs(13.5), T.text_3,
+                                    size_hint_y=None,
+                                    height=line_height(13.5)))
+        if raw:                     # the hex wraps where a line is full
+            self.add_widget(InfoLabel(
+                f"{post['txid']}:{post['vout']} · " +
+                (tr("block {height}", height=post["height"]) if
+                 post["height"] else tr("waiting")) + "\n" +
+                (post["data"] or "—"), color=T.text_3, font_size=fs(13)))
+        hairline(self, "bottom", inset=dp(20))
+        with self.canvas.before:
+            self._bg = Color(0, 0, 0, 0)
+            self._rect = Rectangle()
+        self.bind(pos=self._sync, size=self._sync,
+                  state=lambda _w, st: setattr(
+                      self._bg, "rgba", C(T.press) if st == "down"
+                      else (0, 0, 0, 0)))
+        self.bind(on_release=lambda _w: on_menu(post))
+
+    def _text(self, text: str, unfolded: bool, on_link: Callable,
+              on_unfold: Callable) -> None:
+        self.text = text
+        spans = link_spans(text)
+        cut = len(text)
+        if len(text) > POST_FOLD and not unfolded:
+            cut = POST_FOLD
+            for start, end, _url in spans:      # never half a link
+                if start < cut < end:
+                    cut = start
+            spans = [s for s in spans if s[1] <= cut]
+        shown = text if cut == len(text) else \
+            text[:cut].rstrip("\u200d\ufe0e\ufe0f ") + "…"
+        label = InfoLabel(link_markup(shown, spans, T.accent) if spans
+                          else shown, markup=bool(spans), font_size=fs(16.5))
+        if spans:
+            label.bind(on_ref_press=lambda _w, ref: on_link(
+                spans[int(ref)][2]))
+        self.body_label = label
+        self.add_widget(label)
+        if cut < len(text):
+            more = Btn(tr("Show all"), kind="text", size_hint_x=None)
+            more.width = more.natural_width()
+            more.bind(on_release=lambda _w: on_unfold(self.post))
+            self.add_widget(more)
+
+    def _token(self, data: bytes) -> Widget:
+        """An FEC-20 operation as a compact card: its op, tick and amt read
+        from the JSON."""
+        op, tick, amount = token_fields(data)
+        card = BoxLayout(orientation="vertical", size_hint_y=None,
+                         padding=[dp(14), dp(10), dp(14), dp(10)],
+                         spacing=dp(4))
+        card.bind(minimum_height=card.setter("height"))
+        paint_border(card, T.rule_strong, radius=dp(8))
+        card.add_widget(CapsLabel(tr("FEC-20 token · {op}", op=op or "?"),
+                                  size=10.5, color=T.accent))
+        card.add_widget(InfoLabel(tr("{tick} · {amount}", tick=tick or "?",
+                                     amount=amount) if amount else
+                                  (tick or "?"), font_size=fs(18)))
+        return card
+
+    def _sync(self, *_a) -> None:
+        self._rect.pos, self._rect.size = self.pos, self.size
+
+
+class GlobalChatScreen(PageScreen):
+    """23.0: the chain's public chat, to read (posting comes in 23.2). A
+    page of posts, newest first, the waiting ones above them; "Older" asks
+    for the next. The source said at the top, "From this server" (less
+    what it hides, each hidden post saying so) or "From your own node,
+    unmoderated". The person's own mutes leave posts out (its menu counts
+    them and undoes them); Show raw, for developers, shows each post's
+    bytes and what is not text. The last page read is kept (chain_posts),
+    so the page opens at once, then is asked again."""
+
+    def __init__(self, app: "FextApp", **kw):
+        super().__init__(app, "global_chat", tr("Global chat"),
+                         lambda: app.close_global_chat(), **kw)
+        self.appbar.add_widget(IconButton(
+            "more", label=tr("More"), pos_hint={"center_y": .5},
+            on_release=lambda _w: GlobalChatMenu(self).open()))
+        self.posts: list = []
+        self.waiting: list = []
+        self.next: Optional[str] = None
+        self.older_read = False
+        self.read = False
+        self.trouble: Optional[ChainError] = None
+        self.rules_off = ""
+        self.unfolded: set = set()
+        self.left_out = 0
+        self._key = ""
+        self._drawn = None          # what the page shows, to draw it once
+
+    # ---- what is shown ------------------------------------------------------
+    def show(self) -> None:
+        """The page last kept for this source, at once; then asked."""
+        chain, store = self.app.chain, self.app.store
+        self._key = chain.key()
+        kept = store.chain_page(self._key) if store is not None else None
+        self.posts = kept["posts"] if kept else []
+        self.waiting = kept["waiting"] if kept else []
+        self.next = kept["next"] if kept else None
+        self.read, self.older_read = kept is not None, False
+        self.trouble, self.rules_off = None, ""
+        self.unfolded = set()
+        self.render(force=True)
+        self.refresh()
+
+    def name_of(self, address: str) -> str:
+        """Who paid: "@name" where the directory knows the address (a
+        contact's, or the relay's lookup, checked as every lookup is),
+        else the address shortened."""
+        known = self.app.chain.names.get(address)
+        if known:
+            return "@" + known
+        return short_addr(address, 14) if address else tr("someone unknown")
+
+    def render(self, force: bool = False) -> None:
+        """The page from what was read; drawn again only where something
+        shown has changed (a refresh that brings nothing new keeps the
+        page, and the place the person has scrolled to, as it is)."""
+        body, app = self.body, self.app
+        node = app.chain.node()
+        mutes = tuple(app.store.chain_mutes()) if app.store else ()
+        shown_now = (node, self.read, self.next, self.rules_off,
+                     None if self.trouble is None else (
+                         self.trouble.kind, self.trouble.message),
+                     tuple((p["txid"], p["vout"], p["height"], p["hidden"])
+                           for p in self.waiting + self.posts),
+                     tuple(sorted(self.unfolded)), mutes, app.chain.raw,
+                     tuple(sorted(app.chain.names.items())))
+        if shown_now == self._drawn and not force:
+            return
+        self._drawn = shown_now
+        body.clear_widgets()
+        body.add_widget(InfoLabel(
+            tr("From your own node, unmoderated") if node
+            else tr("From this server"), color=T.text_3, italic=True,
+            font_size=fs(14.5), padding=[dp(20), dp(12), dp(20), dp(4)]))
+        if self.trouble is not None or self.rules_off:
+            body.add_widget(InfoLabel(
+                chain_trouble(self.trouble, node) if self.trouble is not None
+                else self.rules_off, color=T.alert, font_size=fs(15),
+                padding=[dp(20), dp(6)]))
+            rows = offer_server_row(app, self.trouble)
+            if rows:
+                body.add_widget(rows_card(rows))
+        mutes = set(mutes)
+        raw = app.chain.raw
+        shown, self.left_out = 0, 0
+        seen = set()
+        for post in self.waiting + self.posts:
+            key = (post["txid"], post["vout"])
+            if key in seen:
+                continue
+            seen.add(key)
+            if post["paid_by"] and post["paid_by"] in mutes:
+                self.left_out += 1
+                continue
+            row = PostRow(post, tr("paid for by {name}",
+                                   name=self.name_of(post["paid_by"])),
+                          raw, key in self.unfolded, self.post_menu,
+                          lambda url: LinkSheet(app, url).open(),
+                          self.unfold)
+            if row.kind == "other" and not raw:
+                continue
+            body.add_widget(row)
+            shown += 1
+        if not shown and self.trouble is None and not self.rules_off:
+            body.add_widget(InfoLabel(
+                tr("No posts yet") if self.read else tr("Reading the chain…"),
+                color=T.text_3, italic=True, font_size=fs(15),
+                padding=[dp(20), dp(16)]))
+        if self.next:
+            holder = BoxLayout(size_hint_y=None, height=TOUCH + dp(24),
+                               padding=[dp(20), dp(12)])
+            self.older = Btn(tr("Older"), kind="quiet",
+                             on_release=lambda _w: self.load_older())
+            self.older.disabled = self.app.chain.busy("older")
+            holder.add_widget(self.older)
+            body.add_widget(holder)
+
+    def unfold(self, post: dict) -> None:
+        self.unfolded.add((post["txid"], post["vout"]))
+        self.render()
+
+    # ---- asking -------------------------------------------------------------
+    def refresh(self, by_hand: bool = False) -> None:
+        """The newest page, and the waiting posts: status first, for a
+        source whose rules cannot read posts says so instead."""
+        key = self._key
+
+        def job(source: ChainSource) -> tuple:
+            status = source.status()
+            if not status["rules"].can_read_posts:
+                return status, None
+            return status, source.posts(limit=POST_PAGE)
+        if not self.app.chain.run(
+                "posts", job, lambda result, error: self._read(
+                    key, result, error)) and by_hand:
+            self.app._set_status(tr("Already asking…"), COL_TEXT_DIM)
+
+    def _read(self, key: str, result, error) -> None:
+        if key != self._key:
+            return
+        node = self.app.chain.node()
+        if error is not None:
+            self.trouble = error
+        else:
+            status, page = result
+            self.trouble = None
+            if page is None:
+                self.rules_off = chain_rule_words(status["rules"], node)
+            else:
+                self.rules_off = ""
+                self.read = True
+                fresh = {(p["txid"], p["vout"]) for p in page["posts"]}
+                if self.older_read:
+                    self.posts = page["posts"] + [
+                        p for p in self.posts
+                        if (p["txid"], p["vout"]) not in fresh]
+                else:
+                    self.posts, self.next = page["posts"], page["next"]
+                self.waiting = page["waiting"]
+                if self.app.store is not None:
+                    self.app.store.keep_chain_page(key, page)
+                self.ask_names()
+        self.render()
+
+    def load_older(self) -> None:
+        """The next page after the oldest shown ("Older")."""
+        key, after = self._key, self.next
+        if not after:
+            return
+
+        def done(page, error) -> None:
+            if key != self._key or after != self.next:
+                return
+            self.older.disabled = False
+            if error is not None:
+                self.app._set_status(chain_trouble(
+                    error, self.app.chain.node()), COL_DANGER)
+            else:
+                have = {(p["txid"], p["vout"]) for p in self.posts}
+                self.posts += [p for p in page["posts"]
+                               if (p["txid"], p["vout"]) not in have]
+                self.next, self.older_read = page["next"], True
+                self.ask_names()
+            self.render()
+        if self.app.chain.run("older", lambda source: source.posts(
+                before=after, limit=POST_PAGE), done):
+            self.older.disabled = True
+
+    def ask_names(self) -> None:
+        """Payers' names: a contact's from this device; on the server's
+        page, the rest asked of the relay's directory (ApiClient.lookup
+        checks that the key it gives is the address's), an identity's
+        address alone, once a run. From one's own node the relay is not
+        asked: the person chose to read the chain without it, and a look-up
+        would tell it which posts they read (PLAN_CHAIN 4.3)."""
+        chain, store, api = self.app.chain, self.app.store, self.app.api
+        wanted = []
+        for post in self.waiting + self.posts:
+            address = post["paid_by"]
+            if not address or address in chain.names or address in wanted:
+                continue
+            contact = store.get_contact(address) if store is not None \
+                else None
+            if contact and contact.get("username"):
+                chain.names[address] = contact["username"]
+            elif valid_address(address):
+                wanted.append(address)
+            else:
+                chain.names[address] = ""
+        wanted = wanted[:POST_NAMES_ASKED]
+        if not wanted or api is None or chain.node():
+            return
+
+        def work() -> None:
+            found = {}
+            for address in wanted:
+                try:
+                    name = api.lookup(address=address).get("username")
+                except ApiClient.ApiError as exc:
+                    if exc.status == 404:
+                        found[address] = ""
+                    continue
+                except requests.RequestException:
+                    break
+                found[address] = name if isinstance(name, str) and \
+                    valid_username(name) else ""
+            if found:
+                run_on_ui(self._named, found)
+        threading.Thread(target=work, name="chain-names",
+                         daemon=True).start()
+
+    def _named(self, found: dict) -> None:
+        self.app.chain.names.update(found)
+        if any(v for v in found.values()):
+            self.render()
+
+    # ---- a post's menu, the page's ----------------------------------------
+    def post_menu(self, post: dict) -> None:
+        app, items = self.app, []
+        text = post_text(post)
+        if text:
+            items.append(("copy", tr("Copy the text"),
+                          lambda: app.copy_text(text)))
+        payer = post["paid_by"]
+        if payer:
+            items.append(("bell_off", tr("Mute this address"),
+                          lambda: self.mute(payer, True)))
+            items.append(("copy", tr("Copy the address that paid"),
+                          lambda: app.copy_text(payer)))
+        items.append(("copy", tr("Copy the transaction's id"),
+                      lambda: app.copy_text(post["txid"])))
+        MenuSheet(items, title=tr("paid for by {name}",
+                                  name=self.name_of(payer))).open()
+
+    def mute(self, address: str, muted: bool) -> None:
+        """The person's own mute of whoever paid (theirs, whichever source
+        shows the chat), and its undo."""
+        if self.app.store is None:
+            return
+        self.app.store.set_chain_mute(address, muted)
+        self.render()
+        self.app._set_status(
+            tr("Muted: its posts are left out (More › Muted addresses "
+               "undoes it)") if muted else
+            tr("Unmuted: its posts show again"), COL_TEXT_DIM)
+
+    def set_raw(self, on: bool) -> None:
+        self.app.chain.raw = bool(on)
+        self.render()
+
+
+class GlobalChatMenu(Sheet):
+    """23.0: the global chat's own menu: Show raw, the muted addresses (how
+    many posts they leave out of this page, and each one's undo), and
+    Refresh."""
+
+    def __init__(self, screen: GlobalChatScreen) -> None:
+        super().__init__(tr("Global chat"))
+        app = screen.app
+        mutes = app.store.chain_mutes() if app.store is not None else []
+        self.add(rows_card([
+            ListRow("file", tr("Show raw"),
+                    tr("For developers: each post's transaction, output, "
+                       "block and data in hex; data that is not text "
+                       "shows too"),
+                    control=ToggleSwitch(app.chain.raw, screen.set_raw)),
+            ListRow("bell_off", tr("Muted addresses"),
+                    trn("{n} post on this page left out: tap to see who, "
+                        "and to undo",
+                        "{n} posts on this page left out: tap to see who, "
+                        "and to undo", screen.left_out) if mutes else
+                    tr("None: a post's menu mutes whoever paid for it"),
+                    chevron=bool(mutes), on_tap=(lambda: self._go(
+                        lambda: ChainMutesSheet(screen).open()))
+                    if mutes else None),
+            ListRow("retry", tr("Refresh"), on_tap=lambda: self._go(
+                lambda: screen.refresh(by_hand=True)))], inset=0))
+
+    def _go(self, then: Callable) -> None:
+        self.dismiss()
+        Clock.schedule_once(lambda _dt: then(), 0.05)
+
+
+class ChainMutesSheet(Sheet):
+    """23.0: the addresses the person muted in the global chat; a tap shows
+    one's posts again."""
+
+    def __init__(self, screen: GlobalChatScreen) -> None:
+        super().__init__(tr("Muted addresses"),
+                         subtitle=tr("Their posts are left out, for you "
+                                     "only. Tap one to show them again."))
+        self.screen = screen
+        self.add(rows_card([
+            ListRow("bell", screen.name_of(address), address,
+                    on_tap=lambda a=address: self._unmute(a))
+            for address in screen.app.store.chain_mutes()], inset=0))
+
+    def _unmute(self, address: str) -> None:
+        self.dismiss()
+        self.screen.mute(address, False)
+
+
+class GlobalChatWordsSheet(Sheet):
+    """23.0: what the global chat is, said before it can be turned on."""
+
+    def __init__(self, on_yes: Callable) -> None:
+        super().__init__(tr("Global chat"),
+                         subtitle=tr("Before you turn it on"))
+        for words in (
+                tr("Posts there are public and permanent: anyone can read "
+                   "them, and nobody can take one back. Each is tied to the "
+                   "address that paid for it."),
+                tr("From the Ferritext server, this server may hide some "
+                   "posts, and each one hidden says so. From your own node, "
+                   "nothing is hidden.")):
+            self.add(InfoLabel(words, font_size=fs(16)))
+        self._on_yes = on_yes
+        self.add(button_row(
+            Btn(tr("Not now"), kind="quiet",
+                on_release=lambda _w: self.dismiss()),
+            Btn(tr("Turn it on"), on_release=lambda _w: self._yes())))
+
+    def _yes(self) -> None:
+        self.dismiss()
+        self._on_yes()
+
+
+class NodeFolderSheet(Sheet):
+    """23.0: Ferrite Core on this computer, by its data folder: its
+    ferrite.conf gives the port, and its cookie (or rpcuser and
+    rpcpassword, as 2.1.1 to 3.3.0 wrote them) the sign-in, read at each
+    connection. Typed, as the app's folders are typed on a computer."""
+
+    def __init__(self, app: "FextApp", on_done: Callable) -> None:
+        super().__init__(tr("Ferrite Core on this computer"),
+                         subtitle=tr("Ferritext reads its ferrite.conf for "
+                                     "the port, and its cookie to sign in: "
+                                     "Ferrite Core needs server=1."))
+        self.app, self._on_done = app, on_done
+        node = chain_settings()["node"]
+        self.folder = self.add(Field(label=tr("Its data folder")))
+        self.folder.text = node["folder"] or default_node_folder()
+        self.status = self.status_label()
+        self.add(button_row(
+            Btn(tr("The usual folder"), kind="quiet",
+                on_release=lambda _w: setattr(self.folder, "text",
+                                              default_node_folder())),
+            Btn(tr("Use this folder"), on_release=lambda _w: self._save())))
+
+    def _save(self) -> None:
+        folder = os.path.expanduser(self.folder.text.strip())
+        if not folder or not Path(folder).is_dir():
+            self.set_status(self.status, tr("There is no folder {folder}.",
+                                            folder=folder or "?"), T.alert)
+            return
+        save_chain_settings(source="node", node={
+            "url": "", "user": "",
+            "folder": "" if folder == default_node_folder() else folder})
+        self.app.chain.reset()
+        self.dismiss()
+        self._on_done()
+
+
+class NodeAddressSheet(Sheet):
+    """23.0: a Ferrite Core on another computer: its address, the user it
+    gave this app (Copy the lines makes one), and the password, kept by
+    this device's keystore (never in prefs.json) or, where there is none,
+    for this run only. RPC is unsealed HTTP: an address that is not of a
+    home network is taken only once the person says so (PLAN_CHAIN 4.3)."""
+
+    def __init__(self, app: "FextApp", on_done: Callable) -> None:
+        super().__init__(tr("A node on another computer"),
+                         subtitle=tr("RPC is not sealed: use it only on your "
+                                     "own network, or through a VPN."))
+        self.app, self._on_done = app, on_done
+        self._sure = False
+        node = chain_settings()["node"]
+        self.url = self.add(Field(hint="192.168.1.20:9573",
+                                  label=tr("Its address")))
+        self.url.text = node["url"]
+        self.user = self.add(Field(hint=NODE_USER, label=tr("User")))
+        self.user.text = node["user"]
+        kept = DeviceKeystore.available()
+        self.password = self.add(Field(
+            hint=tr("kept by this device's keystore") if kept else
+            tr("kept until Ferritext closes"), label=tr("Password"),
+            password=True))
+        if not kept:
+            self.add(hint(tr("This computer has no keystore (secret-tool on "
+                             "Linux): Ferritext asks for the password each "
+                             "time it starts, and keeps it nowhere.")))
+        self.status = self.status_label()
+        self.buttons = self.add(button_row(
+            Btn(tr("This computer's node"), kind="quiet",
+                on_release=lambda _w: self._local()),
+            Btn(tr("Use this node"), on_release=lambda _w: self._save())))
+
+    def _local(self) -> None:
+        save_chain_settings(source="node", node={"url": "", "user": ""})
+        self.app.chain.reset()
+        self.dismiss()
+        self._on_done()
+
+    def _save(self) -> None:
+        url = node_url_typed(self.url.text)
+        user = self.user.text.strip()
+        if not url:
+            self.set_status(self.status, tr("That is not a node's address: "
+                                            "192.168.1.20:9573, say."),
+                            T.alert)
+            return
+        if user and not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", user):
+            self.set_status(self.status, tr("A user is letters, digits, "
+                                            "dots, dashes and underscores."),
+                            T.alert)
+            return
+        if not node_host_private(url) and not self._sure:
+            self._sure = True
+            self.set_status(self.status, tr(
+                "This address is not on a home network: its password would "
+                "cross the internet unsealed. Tap Use this node again to "
+                "use it anyway."), T.alert)
+            return
+        password = self.password.text
+        save_chain_settings(source="node", node={"url": url, "user": user})
+        self.app.chain.reset()
+        if not password:
+            self.dismiss()
+            self._on_done()
+            return
+        self.buttons.disabled = True
+        self.set_status(self.status, tr("Keeping the password…"))
+
+        def work() -> None:
+            kept = self.app.chain.keep_password(password)
+            run_on_ui(self._kept, kept)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _kept(self, kept: bool) -> None:
+        self.app.chain.reset()
+        if not kept and DeviceKeystore.available():
+            self.app._set_status(tr("The keystore would not keep the "
+                                    "password: it is kept until Ferritext "
+                                    "closes"), COL_TICK_GOLD)
+        self.dismiss()
+        self._on_done()
+
+
+class NodePasswordSheet(Sheet):
+    """23.0: the node's password, asked where this computer has no keystore
+    to keep it: held for this run, never written."""
+
+    def __init__(self, app: "FextApp") -> None:
+        super().__init__(tr("The node's password"),
+                         subtitle=tr("Kept until Ferritext closes: this "
+                                     "computer has no keystore to keep it."))
+        self.app = app
+        self.field = self.add(Field(label=tr("Password"), password=True,
+                                    on_enter=self._save))
+        self.add(button_row(
+            Btn(tr("Cancel"), kind="quiet",
+                on_release=lambda _w: self.dismiss()),
+            Btn(tr("Use it"), on_release=lambda _w: self._save())))
+
+    def _save(self) -> None:
+        if not self.field.text:
+            return
+        self.app.chain.password = self.field.text
+        self.app.chain.reset()
+        self.dismiss()
+        self.app.refresh_chain_page()
+
+
+class NodeTestSheet(Sheet):
+    """23.0: Settings › Ferritecoin › Test: NodeChain.test() run on a
+    worker thread, its report as rows (what, passed or not, the detail in
+    plain words); where the node gave no answer, the server offered."""
+
+    def __init__(self, app: "FextApp") -> None:
+        super().__init__(tr("Test of your node"),
+                         subtitle=tr("Each call Ferritext makes, asked "
+                                     "with harmless arguments; nothing is "
+                                     "sent."))
+        self.app = app
+        self.status = self.status_label()
+        self.set_status(self.status, tr("Asking your node…"))
+        self.rows = BoxLayout(orientation="vertical", size_hint_y=None)
+        self.rows.bind(minimum_height=self.rows.setter("height"))
+        self.add(self.rows)
+        address = app.keys.address if app.keys.has_identity else ""
+
+        def job(source: ChainSource) -> list:
+            if not isinstance(source, NodeChain):
+                raise ChainError("unreachable", "not a node")
+            return source.test(identity_chain_address(
+                address, source.network) if address else "")
+        app.chain.run("test", job, self._done)
+
+    def _done(self, report, error) -> None:
+        if error is not None:
+            self.set_status(self.status, chain_trouble(error, True), T.alert)
+            rows = offer_server_row(self.app, error)
+            if rows:
+                self.rows.add_widget(rows_card(rows, inset=0))
+            return
+        passed = all(ok for _what, ok, _detail in report)
+        self.set_status(self.status, tr("Every check passed") if passed
+                        else tr("Something needs a look: the rows marked "
+                                "with a cross"),
+                        COL_OK if passed else T.alert)
+        rows = []
+        for what, ok, detail in report:
+            shown, words = test_row_words(what, detail)
+            rows.append(ListRow("check" if ok else "close", shown, words,
+                                title_color=None if ok else T.alert))
+        self.rows.add_widget(rows_card(rows, inset=0))
+        if not report or not report[0][1]:
+            error = ChainError("unreachable")
+            more = offer_server_row(self.app, error)
+            if more:
+                self.rows.add_widget(rows_card(more, inset=0))
+
+
+class NodeLinesSheet(Sheet):
+    """23.0: Settings › Ferritecoin › Copy the lines: what a node on
+    another computer needs in its ferrite.conf (node_conf_lines), made with
+    a fresh password that this device keeps; copied, and shown."""
+
+    def __init__(self, app: "FextApp", lines: str, kept: bool,
+                 password: str) -> None:
+        super().__init__(tr("The lines for your node"),
+                         subtitle=tr("Copied. Paste them into ferrite.conf "
+                                     "on the computer where Ferrite Core "
+                                     "runs, start it again, then give its "
+                                     "address here."))
+        self.app = app
+        self.add(InfoLabel(lines.strip(), color=T.text_2, font_size=fs(13.5)))
+        self.add(hint(tr("rpcauth keeps a salted hash of a fresh password, "
+                         "never the password itself; rpcwhitelist lets this "
+                         "user make Ferritext's calls and no other: none of "
+                         "them can spend.")))
+        rows = [ListRow("copy", tr("Copy the lines again"),
+                        on_tap=lambda: app.copy_text(lines))]
+        if not kept:
+            self.add(InfoLabel(tr(
+                "This computer has no keystore: the password is kept until "
+                "Ferritext closes. Copy it and keep it somewhere safe: "
+                "Ferritext asks for it next time."), color=T.alert,
+                font_size=fs(14.5)))
+            rows.append(ListRow("key", tr("Copy the password"),
+                                on_tap=lambda: app.copy_text(password)))
+        self.add(rows_card(rows, inset=0))
 
 class SettingsModal:
     """Pre-9.1 entry point: Settings is a page now."""
@@ -50650,6 +54546,7 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
         self._answer_on_ring: Optional[str] = None
         self._watchdog: Optional[threading.Thread] = None
         self.collector: Optional[QuietCollector] = None        # 18.2
+        self.chain = ChainKeeper(self)                        # 23.0
 
     # ---- lifecycle -----------------------------------------------------------
     def build(self):
@@ -50776,10 +54673,13 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
         self.new_group_screen = NewGroupScreen(self)
         self.settings_screen = SettingsScreen(self)
         self.profile_screen = ProfileScreen(self)
+        self.wallet_screen = WalletScreen(self)                 # 23.0
+        self.global_chat_screen = GlobalChatScreen(self)
         for screen in (self.chats_screen, self.conversation_screen,
                        self.chat_info_screen, self.group_info_screen,
                        self.new_group_screen, self.settings_screen,
-                       self.profile_screen):
+                       self.profile_screen, self.wallet_screen,
+                       self.global_chat_screen):
             self.manager.add_widget(screen)
         self.voice.on_progress = self.conversation_screen.on_voice_progress
         self.voice.on_stop = self.conversation_screen.on_voice_stop
@@ -50802,6 +54702,10 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
             if back not in self.manager.screen_names or back == "profile":
                 back = "chats"
             return back, self.close_profile
+        if current in ("wallet", "global_chat"):              # 23.0
+            return self._page_beneath(current), (
+                self.close_wallet if current == "wallet"
+                else self.close_global_chat)
         if current == "new_group":
             return "chats", self.go_back_to_chats
         return None
@@ -51002,6 +54906,10 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
             self.settings_screen.show()
         elif current == "profile":
             self.profile_screen.show()
+        elif current == "wallet":                             # 23.0
+            self.wallet_screen.show()
+        elif current == "global_chat":
+            self.global_chat_screen.show()
         if current in self.manager.screen_names:
             self._navigate(current, None)
 
@@ -51199,7 +55107,9 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
     def _step_back(self) -> bool:
         """One step back, innermost first: an open sheet, highlight mode,
         the emoji panel, a recording, a pending reply, a call's notes, a
-        page — and only then the app, left for the home screen."""
+        page — and only then the app, left for the home screen. A sheet
+        that must be answered stays; on a phone, over the outermost page,
+        the app leaves with it (23.0)."""
         sheets = [v for v in Window.children if isinstance(v, ModalView)]
         if sheets:
             top = sheets[0]
@@ -51214,6 +55124,19 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
                 return True
             if getattr(top, "dismissable", True) and top.auto_dismiss:
                 top.dismiss()
+            elif IS_ANDROID and isinstance(top, Sheet) and \
+                    not top.dismissable and self._at_outermost_page():
+                # 23.0 (WELCOMEBACK38): a sheet that must be answered (the
+                # first start's Welcome dialog) is not closed by Back, and
+                # until 23.0 Back did nothing there: a person had to use
+                # Home. On the outermost page Back leaves for the home
+                # screen, as it does with nothing over that page, the app
+                # and the sheet kept. Over any other page it does nothing
+                # (a Back there steps back, never out of the app), and so
+                # does a computer's Esc.
+                log.info("back: a sheet to be answered on the outermost "
+                         "page, so to the home screen")
+                android_move_to_back()
             return True
         if self.close_drawer():
             return True
@@ -51226,6 +55149,12 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
             return True
         if current == "settings":
             self.close_settings_page()
+            return True
+        if current == "wallet":                               # 23.0
+            self.close_wallet()
+            return True
+        if current == "global_chat":
+            self.close_global_chat()
             return True
         if current == "new_group":
             self.go_back_to_chats()
@@ -51267,6 +55196,16 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
         android_move_to_back()
         return True
 
+    def _at_outermost_page(self) -> bool:
+        """23.0: the page where _step_back's last step leaves the app: the
+        chat list as it opens, with no menu, search, chats held, archive
+        or requests on it (each of those is a step back first)."""
+        chats = self.chats_screen
+        return self.manager.current == "chats" and not (
+            self.drawer is not None and self.drawer.is_open) and \
+            not chats.searching and not getattr(chats, "selecting", False) \
+            and getattr(chats, "view", "chats") == "chats"
+
     # =========================================================================
     #  Identity lifecycle
     # =========================================================================
@@ -51284,6 +55223,7 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
         self.keys.activate(address)
         self.crypto = CryptoEngine(self.keys)
         self.api = self._api_for(self.keys)
+        self.chain.reset()          # 23.0: the server's route is signed by it
         self.store = LocalStore(self.keys.store_path())
         self._load_pictures()
         self._resume_live()
@@ -56562,6 +60502,74 @@ class FextApp(RemoteControlMixin, MessagingMixin, App):
         self._navigate(back, "right")
         if back == "chats":
             self.chats_screen.refresh_header()
+
+    # ---- 23.0: the wallet and the global chat ---------------------------------
+    def open_wallet(self) -> None:
+        """The identity's wallet: its balance and Receive, read at once and
+        every CHAIN_REFRESH seconds while it shows."""
+        if not self.keys.has_identity:
+            return
+        if self.manager.current != "wallet":
+            self._wallet_from = self.manager.current
+        self.wallet_screen.show()
+        self._navigate("wallet", "left")
+        self.chain.watch()
+
+    def close_wallet(self) -> None:
+        self._close_page("wallet")
+
+    def open_global_chat(self) -> None:
+        """The chain's public chat, while Settings › Ferritecoin has it
+        on."""
+        if not self.keys.has_identity or \
+                not chain_settings()["global_chat"]:
+            return
+        if self.manager.current != "global_chat":
+            self._global_chat_from = self.manager.current
+        self.global_chat_screen.show()
+        self._navigate("global_chat", "left")
+        self.chain.watch()
+
+    def close_global_chat(self) -> None:
+        self._close_page("global_chat")
+
+    def _page_beneath(self, name: str) -> str:
+        """The page a chain page was opened from (one page back)."""
+        back = getattr(self, "_wallet_from" if name == "wallet"
+                       else "_global_chat_from", "chats")
+        if back not in self.manager.screen_names or back in (
+                name, "wallet", "global_chat"):
+            back = "chats"
+        return back
+
+    def _close_page(self, name: str) -> None:
+        back = self._page_beneath(name)
+        if back == "settings":
+            self.settings_screen.show()
+        self._navigate(back, "right")
+        if back == "chats":
+            self.refresh_sidebar()
+            self.chats_screen.refresh_header()
+
+    def use_chain_server(self) -> None:
+        """The person's own node gave no answer, and they chose the server
+        in its place (the app never changes the source by itself)."""
+        save_chain_settings(source="server")
+        self.chain.reset()
+        self._set_status(tr("The chain is read from the Ferritext server "
+                            "now"), COL_TEXT_DIM)
+        self.refresh_chain_page()
+
+    def refresh_chain_page(self) -> None:
+        """The chain page in front shown again, from the source now
+        chosen."""
+        current = self.manager.current
+        if current == "wallet":
+            self.wallet_screen.show()
+        elif current == "global_chat":
+            self.global_chat_screen.show()
+        elif current == "settings":
+            self.settings_screen.show()
 
     # ---- pictures ------------------------------------------------------------------
     def picture_menu(self, gid: Optional[str] = None) -> None:

@@ -3,14 +3,17 @@
 
     xvfb-run -a -s "-screen 0 1280x1024x24" \\
         python3 desktop/playthrough.py main.py [OUTDIR] [--theme light]
-            [--profile STEP] [--wide]
+            [--profile STEP] [--wide] [--chain server]
 
 A phone (392 x 840 dp; --wide: a computer's window, 1180 x 760, the
 list beside the chat) with 40 chats, one of 400 messages and a group; the
 network stubbed out (what is sent is taken as delivered). Each step is
 what a person does, by the same touches a finger makes (a tap inside a
 list waits the 55 ms a list waits to tell a tap from a scroll, as on a
-phone), and is timed twice:
+phone), and is timed twice. 23.0: the walk opens the Wallet and the global
+chat from the menu too, reading the chain from desktop/fake_node.py (the
+stand-in for Ferrite Core, as one's own node found by its data folder) or,
+with --chain server, from the relay's chain routes answered here:
 
   * answered: from the finger lifting to the first frame that shows the
     answer (the chat open, the bubble there), in ms;
@@ -59,6 +62,9 @@ parser.add_argument("--wide", action="store_true",
                     help="a computer's window, 1180 x 760: two panes (19.0)")
 parser.add_argument("--profile", default="", metavar="STEP",
                     help="print where this step's time went")
+parser.add_argument("--chain", choices=("node", "server"), default="node",
+                    help="where the wallet and the global chat read the "
+                    "chain (23.0): the stand-in node, or the server's routes")
 ARGS = parser.parse_args()
 ARGS.outdir = ARGS.outdir or tempfile.mkdtemp(prefix="fext-walk-out-")
 os.makedirs(ARGS.outdir, exist_ok=True)
@@ -156,6 +162,71 @@ def delivered(_api, _recipient, _envelope, _cid):
 
 
 M.ApiClient.send_message = delivered
+
+# ---- 23.0: the chain the wallet and the global chat read ----------------------
+MINE = M.address_script(ME, M.CHAIN_PARAMS["main"])
+SAID = ("The ridge path closes at dusk: start by noon.",
+        "Photos from the summit: https://example.org/summit",
+        '{"p":"fec-20","op":"mint","tick":"FEXT","amt":"21"}',
+        "Who is walking on Saturday?")
+if ARGS.chain == "node":
+    # One's own node on this computer, found by its data folder: its
+    # ferrite.conf gives the port, its cookie the sign-in.
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from fake_node import FakeNode                              # noqa: E402
+    FOLDER = os.path.join(os.environ["HOME"], "ferrite")
+    os.makedirs(FOLDER)
+    NODE = FakeNode(network="main", cookie_dir=FOLDER)
+    PORT = NODE.start().rstrip("/").rsplit(":", 1)[1]
+    with open(os.path.join(FOLDER, "ferrite.conf"), "w") as f:
+        f.write(f"server=1\nrpcport={PORT}\n")
+    NODE.fund(MINE, 1_250_000_000)
+    NODE.fund(MINE, 40_000_000, confirmations=0)
+    for words in SAID:
+        NODE.post(words)
+    NODE.post("On my way to the gate", confirmations=0)
+    M.save_pref("chain", {"source": "node", "node": {
+        "url": "", "user": "", "folder": FOLDER, "network": "main"},
+        "global_chat": True})
+else:
+    # The server: relay 14.0's chain routes, answered here as the relay
+    # would (each coin with its whole transaction, which the app checks).
+    PAID = M.tx_bytes(M.Tx(inputs=[M.TxIn("9f" * 32, 3)],
+                           outputs=[M.TxOut(1_250_000_000, MINE)]))
+    WAITS = M.tx_bytes(M.Tx(inputs=[M.TxIn("8e" * 32, 1)],
+                            outputs=[M.TxOut(40_000_000, MINE)]))
+    ROUTES = {
+        "/api/chain/status": {
+            "network": "main", "height": 1000, "headers": 1000,
+            "synced": True, "pruned": False, "prune_height": 0,
+            "fee_rate": 1, "version": 3030000,
+            "subversion": "/Ferrite:3.3.0/", "protocolversion": 70017,
+            "softforks": ["mwebkernel"],
+            "index": {"state": "running", "synced": True, "tip": 1000}},
+        "/api/chain/coins": {"tip": 1000, "coins": [
+            {"txid": M.tx_id(PAID), "vout": 0, "sat": 0, "height": 990,
+             "coinbase": False, "script": MINE.hex(), "raw": PAID.hex()},
+            {"txid": M.tx_id(WAITS), "vout": 0, "sat": 0, "height": 0,
+             "coinbase": False, "script": MINE.hex(), "raw": WAITS.hex()}]},
+        "/api/chain/posts": {"next": None, "waiting": [], "posts": [
+            {"txid": f"{n + 1:02x}" * 32, "vout": 0, "height": 999 - n,
+             "blockhash": "ab" * 32, "time": int(time.time()) - 600 * n,
+             "data": words.encode().hex(), "flags": ["utf8"],
+             "paid_by": "", "hidden": False}
+            for n, words in enumerate(SAID)] + [
+            {"txid": "ee" * 32, "vout": 0, "height": 990,
+             "blockhash": "ab" * 32, "time": int(time.time()) - 9000,
+             "data": "", "flags": [], "paid_by": "", "hidden": True}]}}
+    real_get = M.ApiClient._get
+
+    def chain_get(api, path, params, headers=None):
+        if path in ROUTES:
+            return json.loads(json.dumps(ROUTES[path]))
+        return real_get(api, path, params, headers)
+    M.ApiClient._get = chain_get
+    M.save_pref("chain", {"source": "server", "node": {
+        "url": "", "user": "", "folder": "", "network": "main"},
+        "global_chat": True})
 
 # ---- the walk's bookkeeping ---------------------------------------------------
 PROFILER = cProfile.Profile()
@@ -509,18 +580,60 @@ def new_chat():
        lambda: any(isinstance(w, M.Sheet) for w in Window.children))
 
 
-def close_sheet():
+def close_sheet(name="sheet_closed"):
     def close():
         for sheet in [w for w in Window.children if isinstance(w, M.Sheet)]:
             sheet.dismiss()
-    do("sheet_closed", "Close the sheet", close,
+    do(name, "Close the sheet", close,
        lambda: not any(isinstance(w, M.Sheet) for w in Window.children))
+
+
+# ---- 23.0: the wallet and the global chat ------------------------------------
+def to_wallet():
+    do("wallet", "Tap Wallet in the menu: the balance read",
+       lambda: tap(find(Window, M.DrawerRow, "Wallet")),
+       lambda: app.manager.current == "wallet" and
+       app.chain.coins is not None and
+       app.wallet_screen.amount.text == "12.5 FEC", settle=0.6)
+
+
+def wallet_back():
+    do("wallet_back", "Tap Back",
+       lambda: tap(find(app.wallet_screen, M.IconButton, "Back")),
+       lambda: app.manager.current == "chats")
+
+
+def post_rows():
+    return [w for w in app.global_chat_screen.body.children
+            if isinstance(w, M.PostRow)]
+
+
+def to_global_chat():
+    do("global_chat", "Tap Global chat in the menu: its posts read",
+       lambda: tap(find(Window, M.DrawerRow, "Global chat")),
+       lambda: app.manager.current == "global_chat" and
+       len(post_rows()) >= len(SAID), settle=0.6)
+
+
+def post_menu():
+    card = next(r for r in post_rows() if r.kind == "token")
+    do("post_menu", "Tap a post: its menu",
+       lambda: tap(card),
+       lambda: any(isinstance(w, M.MenuSheet) for w in Window.children))
+
+
+def global_back():
+    do("global_back", "Tap Back",
+       lambda: tap(find(app.global_chat_screen, M.IconButton, "Back")),
+       lambda: app.manager.current == "chats")
 
 
 state["plan"] = [open_mina, type_a_line, send_it, reply_arrives, tap_message,
                  react, reply_from_menu, scroll_back, back_to_list, open_menu,
                  to_settings, change_theme, leave_settings, new_chat,
-                 close_sheet]
+                 close_sheet, open_menu, to_wallet, wallet_back, open_menu,
+                 to_global_chat, post_menu,
+                 lambda: close_sheet("post_menu_closed"), global_back]
 
 
 # ---- the report ---------------------------------------------------------------
@@ -538,7 +651,8 @@ def finish():
                        os.path.join(ARGS.outdir, name[:-8] + ".png"))
     answered = [s["answered_ms"] for s in STEPS if s["answered_ms"]]
     summary = {
-        "client": M.APP_VERSION, "theme": ARGS.theme, "steps": STEPS,
+        "client": M.APP_VERSION, "theme": ARGS.theme, "chain": ARGS.chain,
+        "steps": STEPS,
         "median_answer_ms": round(statistics.median(answered), 1)
         if answered else None,
         "slowest": max(STEPS, key=lambda s: s["answered_ms"] or 0)["step"]

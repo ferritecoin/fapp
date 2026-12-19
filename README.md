@@ -22,13 +22,13 @@ same key (see [Release signing](#release-signing)).
 
 Every push to the default branch is tested and built, and each new version is
 published to a GitHub Release, whose files never change afterwards. Open the
-**Releases** page (or the **`v22.1.1`** tag) and take:
+**Releases** page (or the **`v23.0.0`** tag) and take:
 
 | Asset | For |
 | --- | --- |
-| `Ferritext-22.1.1.apk` | Android 5.0+ — sideload it via *Install unknown apps*, or `adb install -r`. Calls need Android 6 or later |
-| `Ferritext-22.1.1-windows.exe` | Windows 10 and 11 (64-bit) — the same app in one file, with nothing to install. Windows may say that it does not know the publisher: choose *More info*, then *Run anyway*. |
-| `Ferritext-22.1.1-desktop.py` | Windows / macOS / Linux — one file with its fonts and icons inside. Run it with Python 3.11+ after `pip install kivy requests websocket-client cryptography qrcode pillow`. |
+| `Ferritext-23.0.0.apk` | Android 5.0+ — sideload it via *Install unknown apps*, or `adb install -r`. Calls need Android 6 or later |
+| `Ferritext-23.0.0-windows.exe` | Windows 10 and 11 (64-bit) — the same app in one file, with nothing to install. Windows may say that it does not know the publisher: choose *More info*, then *Run anyway*. |
+| `Ferritext-23.0.0-desktop.py` | Windows / macOS / Linux — one file with its fonts and icons inside. Run it with Python 3.11+ after `pip install kivy requests websocket-client cryptography qrcode pillow`. |
 
 Each Actions run keeps them for a week too: the APK and the desktop file as
 the **`ferritext-release`** artifact, the executable as
@@ -57,12 +57,71 @@ QR code of the page's address, and the steps to install the app and keep
 it running.
 
 ```bash
-python3 tools/download_page.py Ferritext-22.1.1.apk site/ \
+python3 tools/download_page.py Ferritext-23.0.0.apk site/ \
     --url https://your.host/ferritext/        # then serve site/ there
 ```
 
 Relay 12.2.1 and later can serve the page too, at `/download/` on the
 relay's own address: whoever can reach the relay can reach it.
+
+## What's in 23.0.0
+
+The first step of Ferritecoin in Ferritext, and it only reads: your FEC,
+your address to be paid at, and the global FEXT chat. Nothing in 23.0
+builds, signs or sends a transaction from a screen. The wallet's key is
+your identity's key, which never leaves the device. Messages, calls and
+everything else are as in 22.1.1, and 23.0 talks with 22.1.1 and earlier
+as they do with each other.
+
+**Ferritecoin**
+
+- **Settings › Ferritecoin.** Where the app reads the chain: the
+  Ferritext server (the default), or on a computer your own Ferrite Core,
+  in its folder on this computer or at an address on your network with a
+  user and password (kept sealed by the system's keystore, never in
+  plain text). *Test* says what your node can do, one line a check; *Copy
+  the lines* gives what to put in its `ferrite.conf` for this app. When
+  your node cannot be reached the app says so and offers the server; it
+  never switches by itself.
+- **The Wallet page** (in the menu): your balance in FEC, confirmed and
+  waiting; *Receive*, your address in full, its code, and *Copy link*
+  (`ferrite:` and the address). Whoever pays your address sees the name
+  it belongs to, and the page says so.
+- **The global chat** (in the menu once switched on in Settings, off by
+  default): the chain's public messages, newest first, the ones waiting
+  for a block on top. Posts are public and permanent, and tied to the
+  address that paid for them; from the server, it may hide some ("Hidden
+  by this server"); from your own node nothing is hidden, and the app asks
+  the server nothing about what you read. A token's post (FEC-20) is
+  shown as a card; *Show raw* shows each post's transaction and bytes;
+  you can mute an address for yourself. Links ask before they leave the
+  app.
+- **What it needs.** The wallet works with Ferrite Core 3.3.0 and later,
+  through a server running relay 14.0 or your own node. The global chat
+  needs Ferrite Core 4.0's OP_RETURN index (`opreturnindex=1`); until the
+  node has it, the page says so. An older server (relay 13.8 and before)
+  has no chain: the app says that too, and on a computer offers your own
+  node.
+
+**Moving around**
+
+- On a phone, Back over the first start's Welcome dialog (or the sheet
+  that asks for a name) on the chat list leaves for the home screen, the
+  app and the dialog kept; it did nothing there before.
+
+**How it was checked**
+
+- The transactions the app makes are checked against Ferrite Core's own
+  test data (its 500 signature-hash cases and its valid transactions),
+  and against a stand-in node written separately (`desktop/fake_node.py`),
+  which reads and verifies everything it is sent with code of its own:
+  a payment and a post built and signed by the app go through it, and
+  come back as coins, states and posts (`desktop/test_chain_e2e.py`).
+- On the emulators (Android 5, 11, 14 and 16), the app signs a fixed
+  payment and must get the transaction a computer makes (`chain-sign`).
+- No real Ferrite Core was run in making this release: the owner's run
+  of `desktop/node_check.py` on a node is the check that comes before
+  23.1 sends anything.
 
 ## What's in 22.1.1
 
@@ -2174,6 +2233,12 @@ xvfb-run -a python3 desktop/test_gestures.py main.py
 xvfb-run -a python3 desktop/test_touch.py main.py
 xvfb-run -a python3 desktop/test_privacy.py main.py
 python3 desktop/test_backup.py main.py      # runs each device under xvfb-run itself
+python3 desktop/test_chain.py main.py       # 23.0: the chain core, on Ferrite Core's vectors
+python3 desktop/test_chain_source.py main.py old.py   # 23.0: one's own node and the relay's routes
+python3 desktop/test_fake_node.py main.py   # 23.0: the stand-in for Ferrite Core, on its own
+xvfb-run -a python3 desktop/test_chain_e2e.py main.py   # 23.0: the app's payments and posts through it
+xvfb-run -a python3 desktop/test_wallet.py main.py      # 23.0: Settings › Ferritecoin, the Wallet, the global chat
+python3 desktop/node_check.py main.py --folder DIR --network regtest   # a real Ferrite Core (the owner's)
 xvfb-run -a python3.13 desktop/test_video.py main.py   # needs PyAV (requirements-exe.txt)
 xvfb-run -a python3 desktop/test_videomsg.py main.py   # more is checked where PyAV is
 python3 desktop/smoke_exe.py desktop/dist/Ferritext-17.0.0-windows.exe  # a built executable
@@ -2204,6 +2269,11 @@ python desktop\e2e_remote.py desktop\dist\Ferritext.exe   # ...with a built exec
 | `smoke_exe.py` | A built executable started twice in an empty home, as a person would: up, its window drawn, no crash in its log; its size and both start times; and (20.0) its `--check` against plain Python's: it must not be able to do less (CI runs it on Windows) |
 | `test_remote.py` | Remote control and remote sessions (19.0): the events' packets, who may control whom, the access list, special keys, the programs, a restart from afar, the watcher; Windows' and X11's input through stand-ins |
 | `e2e_remote.py` | 20.0: a remote session from end to end with real programs. The away computer is the program itself (`main.py`, or a built executable given as the argument), a controller on the real API, a stand-in relay, and a window that writes down every click and key it is given: the picture, the pointer, buttons, wheel, a drag, typing and editing, shortcuts, a crash (the watcher brings it back), a restart from afar, a new session. Needs a desktop it can send input to (X11 under xvfb-run, or Windows) |
+| `test_chain.py` | 23.0: the chain core: Ferrite Core's own signature-hash cases (500) and its valid transactions that spend P2PKH outputs, base58, BIP 173, addresses of each network (an identity's "Fec1…" read as base58), amounts in whole satoshi, the builders both ways, a payment and a post checked by a P2PKH check of the test's own, sizes, fees, dust and coinbase coins, the rules by what a node can do, a post's text cleaned, a post's kind, the emulators' known answer; and that the section names nothing of the messenger |
+| `test_chain_source.py` | 23.0: one's own Ferrite Core (`NodeChain`) against recorded answers of Ferrite Core's own shapes (sign-in by user and by cookie, a batch, refusals, a malformed answer of each call, a pruned node, waiting coins) and the relay's routes (`RelayChain`: every error, a coin whose previous transaction does not match); schema 16 over 15; a node's `ferrite.conf` read |
+| `test_fake_node.py` | 23.0: the stand-in for Ferrite Core, with a parser and a verifier of its own: transactions it takes and refuses (with Ferrite Core's codes), the OP_RETURN index's six calls followed through new blocks and a reorganisation, sign-in, refusals, batches |
+| `test_chain_e2e.py` | 23.0: the app's own chain code and `NodeChain` against the stand-in: a payment and a post built and signed by the app, taken by the stand-in's own verifier, mined, read back as coins, states and posts |
+| `test_wallet.py` | 23.0: started as a real start does: Settings › Ferritecoin (the source, one's own node on computers only, Test, Copy the lines, the password never in plain text), the Wallet page from either source, the global chat (rows, tokens, hidden, mutes, Show raw, Older, the names asked of the server's directory only on its own page), errors in words, Back one page from each |
 
 To get `old.py`: `git show v9.1.0:main.py > old.py` (or the latest tag before
 the version under test).

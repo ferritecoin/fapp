@@ -1688,7 +1688,7 @@ with bob.store._lock:
     bob.store._db.commit()
 check("rules left behind by an older release's newer state are not used",
       bob.store.group(rgid)["rules"] == {} and
-      M.LocalStore.SCHEMA_VERSION == 15)
+      M.LocalStore.SCHEMA_VERSION >= 15)
 
 print("\n17.4: a group's topics")
 check("topics keep good ids and names, once each; none without a list",
@@ -2780,8 +2780,9 @@ store13._db.commit()
 store13.close()
 store14 = M.LocalStore(Path(probe_db))
 check("a store from 18.x opens with the pins table and (20.0) each "
-      "contact's own away reply, as schema 15",
-      store14._db.execute("PRAGMA user_version").fetchone()[0] == 15 and
+      "contact's own away reply, as schema 15 and later",
+      store14._db.execute("PRAGMA user_version").fetchone()[0] ==
+      M.LocalStore.SCHEMA_VERSION and
       store14.pins("x") == [] and "away_text" in [
           row[1] for row in store14._db.execute(
               "PRAGMA table_info(contacts)")])

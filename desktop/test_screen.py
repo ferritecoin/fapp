@@ -606,19 +606,21 @@ said = [line.split(" ")[1:3] for line in printed.getvalue().splitlines()
 check("on Android 5 every check is skipped, the coders' and the camera's "
       "too: they are a call's (the Devices run's API 21 failed them), and "
       "the scanner's (22.0), which reads a call's camera; a string on an "
-      "Intent is read back there too (21.1)",
+      "Intent is read back there too (21.1), and a fixed payment signed "
+      "(23.0)",
       said == [[c, "SKIP"] for c in (
           "call-classes", "call-audio", "codecs-encoders", "codecs-decoders",
           "camera", "screen", "video-message", "video-draw", "scan",
           "camera-service", "service-notice", "call-notice", "location",
-          "location-service")] + [["string-extra", "PASS"]] +
-      [["live-notice", "SKIP"], ["call-lobby", "SKIP"], ["done", "1/1"]],
+          "location-service")] + [["string-extra", "PASS"],
+                                  ["chain-sign", "PASS"]] +
+      [["live-notice", "SKIP"], ["call-lobby", "SKIP"], ["done", "2/2"]],
       said)
 
 check("\"done\" is the UI thread's to say, once the sheet that Back closes "
       "is open: the emulators' check presses Back on reading it (18.1)",
       "done" not in before_ui and printed.getvalue().splitlines()[-2:] ==
-      ["the Back sheet opens", "FEXT-SELFTEST done 1/1"],
+      ["the Back sheet opens", "FEXT-SELFTEST done 2/2"],
       printed.getvalue().splitlines()[-3:])
 check("the sync service's class and the notifier are found on the UI "
       "thread first, as the app finds them: the check's own thread could "
